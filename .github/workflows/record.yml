@@ -27,6 +27,11 @@ on:
         required: false
         default: "CricfreexRecordings"
         type: string
+      gdrive_remote:
+        description: "Optional rclone remote name (e.g. gdrive1 or gdrive2; blank = auto)"
+        required: false
+        default: ""
+        type: string
 
 jobs:
   record-and-upload:
@@ -91,6 +96,7 @@ jobs:
         env:
           RCLONE_CONF_DATA: ${{ secrets.GDRIVE_RCLONE_CONF }}
           GDRIVE_FOLDER: ${{ inputs.gdrive_folder }}
+          GDRIVE_REMOTE: ${{ inputs.gdrive_remote }}
         run: |
           if [ -z "$RCLONE_CONF_DATA" ]; then
             echo "::error::GDRIVE_RCLONE_CONF secret is not set! Add your rclone.conf contents in Repo Settings -> Secrets -> Actions."
@@ -106,7 +112,10 @@ jobs:
 
           CONF_FILE=$(mktemp)
           printf "%s\n" "$RCLONE_CONF_DATA" > "$CONF_FILE"
-          REMOTE_NAME=$(grep -m1 '^\[.*\]' "$CONF_FILE" | tr -d '[]' | xargs || echo "gdrive")
+          REMOTE_NAME="${GDRIVE_REMOTE}"
+          if [ -z "$REMOTE_NAME" ]; then
+            REMOTE_NAME=$(grep -m1 '^\[.*\]' "$CONF_FILE" | tr -d '[]' | xargs || echo "gdrive")
+          fi
           if [ -z "$REMOTE_NAME" ]; then REMOTE_NAME="gdrive"; fi
 
           echo "Uploading recorded file(s) to ${REMOTE_NAME}:${FOLDER_NAME}/ ..."
