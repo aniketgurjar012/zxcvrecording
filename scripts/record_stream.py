@@ -193,7 +193,6 @@ def run_ffmpeg(url: str, out_path: str, duration_sec: int, referer: str = "") ->
         "-i", url,
         "-t", str(duration_sec),
         "-c", "copy",
-        "-bsf:a", "aac_adtstoasc",
         "-movflags", "+faststart",
         out_path,
     ])
@@ -240,6 +239,21 @@ def main():
         if rc != 0:
             print(f"ffmpeg exited {rc}, falling back to N_m3u8DL-RE...")
             rc = run_n_m3u8dl(stream_url, drm_keys, out_dir, save_name, duration_sec, referer)
+
+    # Remux any .ts / .mkv output into clean .mp4 before uploading to Google Drive
+    for fname in sorted(os.listdir(out_dir)):
+        if fname.endswith((".ts", ".mkv")):
+            src_path = os.path.join(out_dir, fname)
+            if os.path.getsize(src_path) > 10240:
+                mp4_target = os.path.splitext(src_path)[0] + ".mp4"
+                print(f"Remuxing {fname} -> {os.path.basename(mp4_target)} ...")
+                remux = subprocess.run([
+                    "ffmpeg", "-y", "-i", src_path,
+                    "-c", "copy", "-movflags", "+faststart",
+                    mp4_target
+                ])
+                if remux.returncode == 0 and os.path.exists(mp4_target) and os.path.getsize(mp4_target) > 10240:
+                    os.remove(src_path)
 
     recorded = [f for f in os.listdir(out_dir) if f.endswith((".mp4", ".ts", ".mkv")) and os.path.getsize(os.path.join(out_dir, f)) > 10240]
     if not recorded:
