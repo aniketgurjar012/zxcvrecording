@@ -102,7 +102,7 @@ def resolve_json_channel_apis(url: str) -> tuple[str, list[str], str]:
             except Exception as e:
                 print(f"sports.json lookup warning: {e}")
 
-        # 2. Check loura.json / allrounder id.json
+        # 2. Check loura.json / allrounder id.json / fancode.json
         for api_url in ("https://sonujson-v7.pages.dev/loura.json", "https://allrounder2-0.pages.dev/id.json"):
             try:
                 r = requests.get(api_url, headers={"User-Agent": UA}, timeout=8)
@@ -111,6 +111,19 @@ def resolve_json_channel_apis(url: str) -> tuple[str, list[str], str]:
                     for it in (data.get("iframes") or []):
                         if str(it.get("id") or "").strip().lower() == cid.lower() and it.get("iframeSrc"):
                             return it["iframeSrc"].strip(), [], ""
+            except Exception:
+                pass
+
+        if "fancode" in url.lower() or "ci365" in url.lower():
+            try:
+                r = requests.get("https://raw.githubusercontent.com/kajju027/Fancode-Events-Json/refs/heads/main/fancode.json", headers={"User-Agent": UA}, timeout=8)
+                if r.ok:
+                    data = r.json()
+                    for m in (data.get("matches") or []):
+                        if str(m.get("match_id") or "") == cid or str(m.get("id") or "") == cid:
+                            s = m.get("adfree_url") or m.get("dai_url") or m.get("stream_url") or ""
+                            if s:
+                                return s.strip(), [], ""
             except Exception:
                 pass
     except Exception:
@@ -134,9 +147,14 @@ def resolve_via_playwright(target_url: str) -> tuple[str, list[str], str, str]:
 
     try:
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
+            browser = p.chromium.launch(
+                headless=True,
+                args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-blink-features=AutomationControlled"]
+            )
             context = browser.new_context(user_agent=UA, ignore_https_errors=True)
+            context.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
             page = context.new_page()
+            page.route("**/disable-devtool*", lambda route: route.abort())
 
             def on_request(req):
                 u = req.url
