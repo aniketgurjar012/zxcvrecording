@@ -65,8 +65,9 @@ def unpack_html(html: str) -> str:
     return html + ("\n" + "\n".join(extras) if extras else "")
 
 
-def unwrap_stream_and_keys(raw_url: str, raw_key: str) -> tuple[str, list[str]]:
+def unwrap_stream_and_keys(raw_url: str, raw_key: str) -> tuple[str, list[str], str]:
     url = raw_url.strip()
+    referer = ""
     keys = extract_drm_keys(raw_key)
 
     # Unwrap #clearkey= or ?stream= / ?url= / ?key=
@@ -101,6 +102,7 @@ def unwrap_stream_and_keys(raw_url: str, raw_key: str) -> tuple[str, list[str]]:
                     keys.extend(extract_drm_keys(body))
                     media = re.findall(r"https?://[^\s'\"<>\\]+\.(?:mpd|m3u8)(?:[^\s'\"<>\\]*)?", body, re.I)
                     if media:
+                        referer = target
                         url = media[0].replace("\\/", "/")
                         break
                     iframes = re.findall(r"<iframe[^>]+src=[\"']([^\"']+)[\"']", body, re.I)
@@ -116,6 +118,7 @@ def unwrap_stream_and_keys(raw_url: str, raw_key: str) -> tuple[str, list[str]]:
                                 keys.extend(extract_drm_keys(b2))
                                 m2 = re.findall(r"https?://[^\s'\"<>\\]+\.(?:mpd|m3u8)(?:[^\s'\"<>\\]*)?", b2, re.I)
                                 if m2:
+                                    referer = ifr
                                     url = m2[0].replace("\\/", "/")
                                     break
             except Exception as e:
@@ -123,7 +126,7 @@ def unwrap_stream_and_keys(raw_url: str, raw_key: str) -> tuple[str, list[str]]:
 
     # Deduplicate keys preserving order
     dedup_keys = list(dict.fromkeys(keys))
-    return url, dedup_keys
+    return url, dedup_keys, referer
 
 
 def sanitize_filename(name: str) -> str:
@@ -138,7 +141,7 @@ def format_hms(total_seconds: int) -> str:
     return f"{h:02d}:{m:02d}:{s:02d}"
 
 
-def run_n_m3u8dl(url: str, keys: list[str], out_dir: str, save_name: str, duration_sec: int) -> int:
+def run_n_m3u8dl(url: str, keys: list[str], out_dir: str, save_name: str, duration_sec: int, referer: str = "") -> int:
     re_bin = shutil.which("N_m3u8DL-RE")
     if not re_bin:
         print("N_m3u8DL-RE not found in PATH")
@@ -155,6 +158,12 @@ def run_n_m3u8dl(url: str, keys: list[str], out_dir: str, save_name: str, durati
         "--no-log",
         "-H", f"User-Agent: {UA}",
     ]
+    if referer:
+        p = urllib.parse.urlparse(referer)
+        origin = f"{p.scheme}://{p.netloc}" if p.scheme and p.netloc else ""
+        cmd.extend(["-H", f"Referer: {referer}"])
+        if origin:
+            cmd.extend(["-H", f"Origin: {origin}"])
     for k in keys:
         cmd.extend(["--key", k])
     print("Starting N_m3u8DL-RE recording...")
@@ -162,10 +171,21 @@ def run_n_m3u8dl(url: str, keys: list[str], out_dir: str, save_name: str, durati
     return proc.returncode
 
 
-def run_ffmpeg(url: str, out_path: str, duration_sec: int) -> int:
+def run_ffmpeg(url: str, out_path: str, duration_sec: int, referer: str = "") -> int:
+    hdr_lines = []
+    if referer:
+        p = urllib.parse.urlparse(referer)
+        origin = f"{p.scheme}://{p.netloc}" if p.scheme and p.netloc else ""
+        hdr_lines.append(f"Referer: {referer}")
+        if origin:
+            hdr_lines.append(f"Origin: {origin}")
     cmd = [
         "ffmpeg", "-y",
         "-user_agent", UA,
+    ]
+    if hdr_lines:
+        cmd.extend(["-headers", "\r\n".join(hdr_lines) + "\r\n"])
+    cmd.extend([
         "-reconnect", "1",
         "-reconnect_streamed", "1",
         "-reconnect_delay_max", "5",
@@ -176,7 +196,7 @@ def run_ffmpeg(url: str, out_path: str, duration_sec: int) -> int:
         "-bsf:a", "aac_adtstoasc",
         "-movflags", "+faststart",
         out_path,
-    ]
+    ])
     print("Starting ffmpeg recording...")
     proc = subprocess.run(cmd)
     return proc.returncode
@@ -199,7 +219,7 @@ def main():
     dur_min = max(1, min(335, dur_min))
     duration_sec = dur_min * 60
 
-    stream_url, drm_keys = unwrap_stream_and_keys(raw_url, raw_key)
+    stream_url, drm_keys, referer = unwrap_stream_and_keys(raw_url, raw_key)
     ts = datetime.datetime.utcnow().strftime("%Y%m%d_%H%M%S")
     safe_title = sanitize_filename(title)
     save_name = f"{safe_title}_{ts}"
@@ -211,15 +231,15 @@ def main():
 
     is_mpd = bool(re.search(r"\.mpd(\?|$|#)", stream_url, re.I)) or len(drm_keys) > 0
     if is_mpd:
-        rc = run_n_m3u8dl(stream_url, drm_keys, out_dir, save_name, duration_sec)
+        rc = run_n_m3u8dl(stream_url, drm_keys, out_dir, save_name, duration_sec, referer)
         if rc != 0 and not drm_keys:
             print(f"N_m3u8DL-RE exited {rc}, falling back to ffmpeg...")
-            rc = run_ffmpeg(stream_url, out_mp4, duration_sec)
+            rc = run_ffmpeg(stream_url, out_mp4, duration_sec, referer)
     else:
-        rc = run_ffmpeg(stream_url, out_mp4, duration_sec)
+        rc = run_ffmpeg(stream_url, out_mp4, duration_sec, referer)
         if rc != 0:
             print(f"ffmpeg exited {rc}, falling back to N_m3u8DL-RE...")
-            rc = run_n_m3u8dl(stream_url, drm_keys, out_dir, save_name, duration_sec)
+            rc = run_n_m3u8dl(stream_url, drm_keys, out_dir, save_name, duration_sec, referer)
 
     recorded = [f for f in os.listdir(out_dir) if f.endswith((".mp4", ".ts", ".mkv")) and os.path.getsize(os.path.join(out_dir, f)) > 10240]
     if not recorded:
