@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ZXCV Cloud Recorder → Google Drive</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --card: #111827;
+      --border: #1f2937;
+      --text: #f3f4f6;
+      --muted: #9ca3af;
+      --red: #ef4444;
+      --blue: #3b82f6;
+      --green: #10b981;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 16px;
+    }
+    .wrap { max-width: 680px; margin: 0 auto; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px;
+      margin-bottom: 16px;
+    }
+    h1 { font-size: 20px; margin: 0 0 6px; }
+    p.sub { margin: 0 0 14px; font-size: 13px; color: var(--muted); }
+    label { display: block; font-size: 12px; font-weight: 700; color: #cbd5e1; margin: 12px 0 5px; }
+    input, select {
+      width: 100%;
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid #334155;
+      background: #0f172a;
+      color: #fff;
+      font-size: 14px;
+    }
+    .row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    @media (max-width: 520px) { .row { grid-template-columns: 1fr; } }
+    button {
+      width: 100%;
+      margin-top: 16px;
+      padding: 12px;
+      border: none;
+      border-radius: 8px;
+      font-size: 15px;
+      font-weight: 800;
+      cursor: pointer;
+      color: #fff;
+      background: var(--red);
+    }
+    button.sec { background: var(--blue); margin-top: 10px; font-size: 13px; padding: 9px; }
+    button:disabled { opacity: 0.6; cursor: not-allowed; }
+    .status {
+      margin-top: 12px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: #0f172a;
+      border: 1px solid #334155;
+      font-size: 13px;
+      display: none;
+    }
+    .run-item {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 10px;
+      border-bottom: 1px solid var(--border);
+      font-size: 13px;
+      gap: 10px;
+    }
+    .run-item:last-child { border-bottom: none; }
+    .badge {
+      padding: 3px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      background: #1e293b;
+    }
+    a { color: #60a5fa; text-decoration: none; }
+    code { background: #0f172a; padding: 2px 5px; border-radius: 4px; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h1>🔴 Cloud Stream Recorder → Google Drive</h1>
+      <p class="sub">Zero-cost GitHub Actions cloud recorder (up to 5h 35m per video). Runs 100% in cloud without laptop or phone open.</p>
+
+      <label for="ghToken">GitHub Personal Access Token (saved only in your browser)</label>
+      <input type="password" id="ghToken" placeholder="ghp_... or github_pat_... (needs Actions: Read & Write)" />
+
+      <label for="streamUrl">Stream URL (.m3u8, .mpd, or webpage link)</label>
+      <input type="text" id="streamUrl" placeholder="https://.../index.mpd or https://.../live.m3u8" />
+
+      <label for="drmKey">ClearKey DRM (optional, kid:key)</label>
+      <input type="text" id="drmKey" placeholder="32hexkid:32hexkey (comma-separated if multiple)" />
+
+      <div class="row">
+        <div>
+          <label for="title">Recording Title</label>
+          <input type="text" id="title" value="Live_Match" placeholder="IND_vs_AUS" />
+        </div>
+        <div>
+          <label for="duration">Duration Limit</label>
+          <select id="duration">
+            <option value="60">1 Hour (60 min)</option>
+            <option value="180">3 Hours (180 min)</option>
+            <option value="300" selected>5 Hours (300 min)</option>
+            <option value="335">5h 35m Max (335 min)</option>
+          </select>
+        </div>
+      </div>
+
+      <label for="gdriveFolder">Google Drive Folder</label>
+      <input type="text" id="gdriveFolder" value="CricfreexRecordings" />
+
+      <button id="startBtn">🔴 Start Cloud Recording</button>
+      <div id="statusBox" class="status"></div>
+    </div>
+
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <h1 style="font-size:16px;">📡 Recent Cloud Recordings</h1>
+        <button id="refreshBtn" class="sec" style="width:auto;margin:0;padding:6px 12px;">Refresh</button>
+      </div>
+      <div id="runsList" style="margin-top:10px;font-size:13px;color:var(--muted);">
+        Enter GitHub token & click Refresh to view live workflow runs.
+      </div>
+    </div>
+
+    <div class="card" style="font-size:13px;color:var(--muted);line-height:1.5;">
+      <strong style="color:#fff;">1-Time Free Setup:</strong><br/>
+      1. Add <code>GDRIVE_RCLONE_CONF</code> in GitHub Repo → Settings → Secrets and variables → Actions.<br/>
+      2. Create a Fine-grained GitHub Token for <code>aniketgurjar012/zxcvrecording</code> with <b>Actions: Read & Write</b>.<br/>
+      3. Paste token above (stored locally in your phone browser only). You can also trigger directly from GitHub Actions tab without any token!
+    </div>
+  </div>
+
+  <script>
+    const OWNER = "aniketgurjar012";
+    const REPO = "zxcvrecording";
+    const WORKFLOW = "record.yml";
+
+    const $ = (id) => document.getElementById(id);
+    const savedTok = localStorage.getItem("zxcv_gh_token") || "";
+    if (savedTok) $("ghToken").value = savedTok;
+
+    function showStatus(msg, ok = true) {
+      const box = $("statusBox");
+      box.style.display = "block";
+      box.style.borderColor = ok ? "#10b981" : "#ef4444";
+      box.innerHTML = msg;
+    }
+
+    async function loadRuns() {
+      const tok = $("ghToken").value.trim();
+      const headers = { "Accept": "application/vnd.github+json" };
+      if (tok) headers["Authorization"] = `Bearer ${tok}`;
+      try {
+        const res = await fetch(`https://api.github.com/repos/${OWNER}/${REPO}/actions/workflows/${WORKFLOW}/runs?per_page=8`, { headers });
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        const data = await res.json();
+        const runs = data.workflow_runs || [];
+        if (!runs.length) {
+          $("runsList").innerHTML = "No recording runs yet.";
+          return;
+        }
+        $("runsList").innerHTML = runs.map(r => {
+          const st = r.status === "completed" ? (r.conclusion || "done") : r.status;
+          const color = st === "success" ? "#10b981" : (st === "in_progress" || st === "queued" ? "#f59e0b" : "#ef4444");
+          const dt = new Date(r.created_at).toLocaleString();
+          return `
+            <div class="run-item">
+              <div>
+                <div style="font-weight:700;color:#fff;">#${r.run_number} • ${dt}</div>
+                <div style="font-size:11px;color:#9ca3af;"><a href="${r.html_url}" target="_blank">Open Action Logs ↗</a></div>
+              </div>
+              <span class="badge" style="color:${color};border:1px solid ${color};">${st.toUpperCase()}</span>
+            </div>
+          `;
+        }).join("");
+      } catch (err) {
+        $("runsList").innerHTML = `Could not load runs (${err.message}).`;
+      }
+    }
+
+    $("startBtn").addEventListener("click", async () => {
+      const tok = $("ghToken").value.trim();
+      const streamUrl = $("streamUrl").value.trim();
+      const drmKey = $("drmKey").value.trim();
+      const title = $("title").value.trim() || "Live_Match";
+      const duration = $("duration").value;
+      const gdriveFolder = $("gdriveFolder").value.trim() || "CricfreexRecordings";
+
+      if (!tok) return showStatus("Please paste your GitHub Token first!", false);
+      if (!streamUrl) return showStatus("Please paste a Stream URL!", false);
+
+      localStorage.setItem("zxcv_gh_token", tok);
+      $("startBtn").disabled = true;
+      $("startBtn").textContent = "Starting Cloud Recorder...";
+
+      try {
+        const res = await fetch(`https://api.github.com/repos/${OWNER}/${REPO}/actions/workflows/${WORKFLOW}/dispatches`, {
+          method: "POST",
+          headers: {
+            "Accept": "application/vnd.github+json",
+            "Authorization": `Bearer ${tok}`,
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify({
+            ref: "main",
+            inputs: {
+              stream_url: streamUrl,
+              drm_key: drmKey,
+              title: title,
+              duration_minutes: duration,
+              gdrive_folder: gdriveFolder
+            }
+          })
+        });
+
+        if (res.status === 204 || res.ok) {
+          showStatus(`✅ Cloud Recording Started! Video will auto-save to Google Drive folder <b>${gdriveFolder}</b>. You can close this page now.`);
+          setTimeout(loadRuns, 2500);
+        } else {
+          const errText = await res.text();
+          showStatus(`❌ Failed (${res.status}): ${errText}`, false);
+        }
+      } catch (err) {
+        showStatus(`❌ Error: ${err.message}`, false);
+      } finally {
+        $("startBtn").disabled = false;
+        $("startBtn").textContent = "🔴 Start Cloud Recording";
+      }
+    });
+
+    $("refreshBtn").addEventListener("click", loadRuns);
+    loadRuns();
+  </script>
+</body>
+</html>

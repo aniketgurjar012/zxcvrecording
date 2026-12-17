@@ -1,0 +1,113 @@
+name: Cloud Stream Recorder (to Google Drive)
+
+on:
+  workflow_dispatch:
+    inputs:
+      stream_url:
+        description: "Stream URL (.m3u8, .mpd, or webpage URL)"
+        required: true
+        type: string
+      drm_key:
+        description: "Optional ClearKey DRM (kid:key, comma-separated for multiple)"
+        required: false
+        default: ""
+        type: string
+      title:
+        description: "Recording title / filename prefix"
+        required: false
+        default: "Live_Match"
+        type: string
+      duration_minutes:
+        description: "Max recording duration in minutes (max 335 = 5h 35m)"
+        required: false
+        default: "300"
+        type: string
+      gdrive_folder:
+        description: "Google Drive folder name"
+        required: false
+        default: "CricfreexRecordings"
+        type: string
+
+jobs:
+  record-and-upload:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Mask sensitive inputs
+        shell: bash
+        env:
+          STREAM_URL: ${{ inputs.stream_url }}
+          DRM_KEY: ${{ inputs.drm_key }}
+        run: |
+          if [ -n "$STREAM_URL" ]; then echo "::add-mask::$STREAM_URL"; fi
+          if [ -n "$DRM_KEY" ]; then echo "::add-mask::$DRM_KEY"; fi
+
+      - name: Install ffmpeg, rclone, and N_m3u8DL-RE
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg rclone curl unzip python3-requests
+          mkdir -p "$HOME/bin"
+          RE_URL=$(curl -s https://api.github.com/repos/nilaoda/N_m3u8DL-RE/releases/latest | grep -oE 'https://[^"]+linux-x64[^"]+\.tar\.gz' | head -n 1 || true)
+          if [ -n "$RE_URL" ]; then
+            curl -sL "$RE_URL" -o /tmp/re.tar.gz
+            tar -xzf /tmp/re.tar.gz -C /tmp
+            RE_BIN=$(find /tmp -type f -name "N_m3u8DL-RE*" | head -n 1 || true)
+            if [ -n "$RE_BIN" ]; then
+              chmod +x "$RE_BIN"
+              mv "$RE_BIN" "$HOME/bin/N_m3u8DL-RE"
+            fi
+          fi
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          ffmpeg -version | head -n 1
+          rclone version | head -n 1
+
+      - name: Record live stream
+        id: record
+        shell: bash
+        env:
+          STREAM_URL: ${{ inputs.stream_url }}
+          DRM_KEY: ${{ inputs.drm_key }}
+          REC_TITLE: ${{ inputs.title }}
+          DURATION_MIN: ${{ inputs.duration_minutes }}
+        run: |
+          mkdir -p recordings
+          python3 scripts/record_stream.py
+
+      - name: Upload recording to Google Drive
+        if: always()
+        shell: bash
+        env:
+          RCLONE_CONF_DATA: ${{ secrets.GDRIVE_RCLONE_CONF }}
+          GDRIVE_FOLDER: ${{ inputs.gdrive_folder }}
+        run: |
+          if [ -z "$RCLONE_CONF_DATA" ]; then
+            echo "::error::GDRIVE_RCLONE_CONF secret is not set! Add your rclone.conf contents in Repo Settings -> Secrets -> Actions."
+            exit 1
+          fi
+
+          FOLDER_NAME="${GDRIVE_FOLDER:-CricfreexRecordings}"
+          FILES=$(find recordings -type f \( -name "*.mp4" -o -name "*.ts" -o -name "*.mkv" \) -size +10k || true)
+          if [ -z "$FILES" ]; then
+            echo "::warning::No recorded video file found to upload."
+            exit 1
+          fi
+
+          CONF_FILE=$(mktemp)
+          printf "%s\n" "$RCLONE_CONF_DATA" > "$CONF_FILE"
+          REMOTE_NAME=$(grep -m1 '^\[.*\]' "$CONF_FILE" | tr -d '[]' | xargs || echo "gdrive")
+          if [ -z "$REMOTE_NAME" ]; then REMOTE_NAME="gdrive"; fi
+
+          echo "Uploading recorded file(s) to ${REMOTE_NAME}:${FOLDER_NAME}/ ..."
+          for f in $FILES; do
+            ls -lh "$f"
+            rclone copy "$f" "${REMOTE_NAME}:${FOLDER_NAME}/" --config "$CONF_FILE" --drive-chunk-size 64M --transfers 2 --stats 15s -v
+          done
+
+          rm -f "$CONF_FILE"
+          rm -rf recordings
+          echo "Upload complete and local files cleaned!"
