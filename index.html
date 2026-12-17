@@ -120,8 +120,20 @@
         </div>
       </div>
 
-      <label for="gdriveFolder">Google Drive Folder</label>
-      <input type="text" id="gdriveFolder" value="CricfreexRecordings" />
+      <div class="row">
+        <div>
+          <label for="gdriveFolder">Google Drive Folder</label>
+          <input type="text" id="gdriveFolder" value="CricfreexRecordings" />
+        </div>
+        <div>
+          <label for="gdriveRemote">Drive Remote (Optional)</label>
+          <select id="gdriveRemote">
+            <option value="">Auto (First in secret)</option>
+            <option value="gdrive2">gdrive2</option>
+            <option value="gdrive1">gdrive1</option>
+          </select>
+        </div>
+      </div>
 
       <button id="startBtn">🔴 Start Cloud Recording</button>
       <div id="statusBox" class="status"></div>
@@ -200,6 +212,7 @@
       const title = $("title").value.trim() || "Live_Match";
       const duration = $("duration").value;
       const gdriveFolder = $("gdriveFolder").value.trim() || "CricfreexRecordings";
+      const gdriveRemote = $("gdriveRemote") ? $("gdriveRemote").value.trim() : "";
 
       if (!tok) return showStatus("Please paste your GitHub Token first!", false);
       if (!streamUrl) return showStatus("Please paste a Stream URL!", false);
@@ -223,7 +236,8 @@
               drm_key: drmKey,
               title: title,
               duration_minutes: duration,
-              gdrive_folder: gdriveFolder
+              gdrive_folder: gdriveFolder,
+              gdrive_remote: gdriveRemote
             }
           })
         });
