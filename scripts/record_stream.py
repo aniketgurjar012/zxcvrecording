@@ -65,9 +65,154 @@ def unpack_html(html: str) -> str:
     return html + ("\n" + "\n".join(extras) if extras else "")
 
 
-def unwrap_stream_and_keys(raw_url: str, raw_key: str) -> tuple[str, list[str], str]:
+def resolve_json_channel_apis(url: str) -> tuple[str, list[str], str]:
+    """Resolve ci365, sonucdn-v5, ohhocric, allrounder ?id= links via their JSON APIs."""
+    try:
+        parsed = urllib.parse.urlparse(url)
+        qs = urllib.parse.parse_qs(parsed.query)
+        cid = (qs.get("id") or qs.get("ch") or qs.get("channel") or [""])[0].strip()
+        if not cid and parsed.query and "=" not in parsed.query:
+            cid = parsed.query.strip()
+        if not cid:
+            return "", [], ""
+
+        # 1. Check sonujson-v7/Data/sports.json (ci365, sonucdn-v5)
+        if any(d in url.lower() for d in ("ci365", "sonucdn", "sonujson", "star", "jio")):
+            try:
+                r = requests.get("https://sonujson-v7.pages.dev/Data/sports.json", headers={"User-Agent": UA}, timeout=10)
+                if r.ok:
+                    data = r.json()
+                    items = data if isinstance(data, list) else (data.get("channels") or data.get("streams") or data.get("data") or [])
+                    for it in items:
+                        it_id = str(it.get("id") or it.get("channel_id") or "").strip()
+                        if it_id.lower() == cid.lower():
+                            s_url = (it.get("stream_url") or it.get("url") or "").strip()
+                            cookie = (it.get("cookie") or "").strip()
+                            keys = []
+                            if isinstance(it.get("sonuxs"), list):
+                                for k in it["sonuxs"]:
+                                    keys.extend(extract_drm_keys(str(k)))
+                            if it.get("key_id") and it.get("key"):
+                                keys.extend(extract_drm_keys(f"{it['key_id']}:{it['key']}"))
+                            if it.get("drm_key"):
+                                keys.extend(extract_drm_keys(str(it["drm_key"])))
+                            if s_url:
+                                print(f"Resolved via sports.json ({it_id}): {len(keys)} DRM keys, cookie={bool(cookie)}")
+                                return s_url, list(dict.fromkeys(keys)), cookie
+            except Exception as e:
+                print(f"sports.json lookup warning: {e}")
+
+        # 2. Check loura.json / allrounder id.json
+        for api_url in ("https://sonujson-v7.pages.dev/loura.json", "https://allrounder2-0.pages.dev/id.json"):
+            try:
+                r = requests.get(api_url, headers={"User-Agent": UA}, timeout=8)
+                if r.ok:
+                    data = r.json()
+                    for it in (data.get("iframes") or []):
+                        if str(it.get("id") or "").strip().lower() == cid.lower() and it.get("iframeSrc"):
+                            return it["iframeSrc"].strip(), [], ""
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return "", [], ""
+
+
+def resolve_via_playwright(target_url: str) -> tuple[str, list[str], str, str]:
+    """Use headless Chromium to execute JS embeds (e.g. ehgembxe.cfd) and sniff live .m3u8/.mpd + headers."""
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        print("Playwright not installed, skipping browser sniff.")
+        return "", [], "", ""
+
+    print(f"Launching Playwright Chromium to resolve JS stream for: {target_url}")
+    found_media = []
+    found_keys = []
+    found_referer = target_url
+    found_cookie = ""
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
+            context = browser.new_context(user_agent=UA, ignore_https_errors=True)
+            page = context.new_page()
+
+            def on_request(req):
+                u = req.url
+                if re.search(r"\.(m3u8|mpd)(\?|$|#)", u, re.I) or ("/tflix/" in u and ".m3u8" in u):
+                    if u not in found_media:
+                        found_media.append(u)
+                    hdrs = req.headers or {}
+                    nonlocal found_referer, found_cookie
+                    if hdrs.get("referer"):
+                        found_referer = hdrs["referer"]
+                    if hdrs.get("cookie"):
+                        found_cookie = hdrs["cookie"]
+
+            def on_response(resp):
+                try:
+                    u = resp.url
+                    ct = (resp.headers.get("content-type") or "").lower()
+                    if any(t in ct for t in ("json", "javascript", "text")) or ".json" in u:
+                        if resp.status == 200:
+                            body = resp.text()
+                            if body and len(body) < 200000:
+                                found_keys.extend(extract_drm_keys(body))
+                                for m in re.findall(r"https?://[^\s'\"<>\\]+\.(?:mpd|m3u8)(?:[^\s'\"<>\\]*)?", body, re.I):
+                                    clean_m = m.replace("\\/", "/")
+                                    if clean_m not in found_media:
+                                        found_media.append(clean_m)
+                except Exception:
+                    pass
+
+            page.on("request", on_request)
+            page.on("response", on_response)
+
+            try:
+                page.goto(target_url, wait_until="domcontentloaded", timeout=20000)
+            except Exception:
+                pass
+
+            # Wait up to 12 seconds for JS player to request .m3u8 / .mpd
+            for _ in range(24):
+                if found_media:
+                    break
+                page.wait_for_timeout(500)
+
+            # Grab DOM video/source/iframe if still empty
+            if not found_media:
+                try:
+                    html = page.content()
+                    found_keys.extend(extract_drm_keys(html))
+                    for m in re.findall(r"https?://[^\s'\"<>\\]+\.(?:mpd|m3u8)(?:[^\s'\"<>\\]*)?", html, re.I):
+                        if m not in found_media:
+                            found_media.append(m)
+                except Exception:
+                    pass
+
+            if not found_cookie:
+                try:
+                    cookies = context.cookies()
+                    if cookies:
+                        found_cookie = "; ".join(f"{c['name']}={c['value']}" for c in cookies)
+                except Exception:
+                    pass
+
+            browser.close()
+    except Exception as e:
+        print(f"Playwright resolution warning: {e}")
+
+    best_url = found_media[0] if found_media else ""
+    if best_url:
+        print(f"Playwright captured stream! ({len(found_keys)} DRM keys)")
+    return best_url, list(dict.fromkeys(found_keys)), found_referer, found_cookie
+
+
+def unwrap_stream_and_keys(raw_url: str, raw_key: str) -> tuple[str, list[str], str, str]:
     url = raw_url.strip()
     referer = ""
+    cookie = ""
     keys = extract_drm_keys(raw_key)
 
     # Unwrap #clearkey= or ?stream= / ?url= / ?key=
@@ -92,27 +237,35 @@ def unwrap_stream_and_keys(raw_url: str, raw_key: str) -> tuple[str, list[str], 
     except Exception:
         pass
 
-    # If still a webpage (not .m3u8/.mpd/.mp4), scrape 1-2 hops for media + DRM key
+    # Step 1: Try JSON channel APIs (ci365, sonucdn-v5, ohhocric, allrounder)
     if not re.search(r"\.(m3u8|mpd|mp4|ts)(\?|$|#)", url, re.I):
-        for target in [url]:
-            try:
-                resp = requests.get(target, headers={"User-Agent": UA}, timeout=15)
-                if resp.ok and resp.text:
-                    body = unpack_html(resp.text)
-                    keys.extend(extract_drm_keys(body))
-                    media = re.findall(r"https?://[^\s'\"<>\\]+\.(?:mpd|m3u8)(?:[^\s'\"<>\\]*)?", body, re.I)
-                    if media:
-                        referer = target
-                        url = media[0].replace("\\/", "/")
-                        break
+        api_url, api_keys, api_cookie = resolve_json_channel_apis(url)
+        if api_url:
+            url = api_url
+            keys.extend(api_keys)
+            if api_cookie:
+                cookie = api_cookie
+
+    # Step 2: Static HTML + 1-hop iframe extraction (fast path for kpores.ru etc.)
+    if not re.search(r"\.(m3u8|mpd|mp4|ts)(\?|$|#)", url, re.I):
+        try:
+            resp = requests.get(url, headers={"User-Agent": UA}, timeout=15)
+            if resp.ok and resp.text:
+                body = unpack_html(resp.text)
+                keys.extend(extract_drm_keys(body))
+                media = re.findall(r"https?://[^\s'\"<>\\]+\.(?:mpd|m3u8)(?:[^\s'\"<>\\]*)?", body, re.I)
+                if media:
+                    referer = url
+                    url = media[0].replace("\\/", "/")
+                else:
                     iframes = re.findall(r"<iframe[^>]+src=[\"']([^\"']+)[\"']", body, re.I)
                     for ifr in iframes[:3]:
                         if ifr.startswith("//"):
                             ifr = "https:" + ifr
                         elif ifr.startswith("/"):
-                            ifr = urllib.parse.urljoin(target, ifr)
+                            ifr = urllib.parse.urljoin(url, ifr)
                         if ifr.startswith("http"):
-                            r2 = requests.get(ifr, headers={"User-Agent": UA, "Referer": target}, timeout=12)
+                            r2 = requests.get(ifr, headers={"User-Agent": UA, "Referer": url}, timeout=12)
                             if r2.ok and r2.text:
                                 b2 = unpack_html(r2.text)
                                 keys.extend(extract_drm_keys(b2))
@@ -121,12 +274,22 @@ def unwrap_stream_and_keys(raw_url: str, raw_key: str) -> tuple[str, list[str], 
                                     referer = ifr
                                     url = m2[0].replace("\\/", "/")
                                     break
-            except Exception as e:
-                print(f"Page extraction warning: {e}")
+        except Exception as e:
+            print(f"Page extraction warning: {e}")
 
-    # Deduplicate keys preserving order
+    # Step 3: Playwright Chromium fallback for JS-loaded players (e.g. ehgembxe.cfd/imifneoj-1129)
+    if not re.search(r"\.(m3u8|mpd|mp4|ts)(\?|$|#)", url, re.I):
+        pw_url, pw_keys, pw_ref, pw_cookie = resolve_via_playwright(url)
+        if pw_url:
+            url = pw_url
+            keys.extend(pw_keys)
+            if pw_ref:
+                referer = pw_ref
+            if pw_cookie:
+                cookie = pw_cookie
+
     dedup_keys = list(dict.fromkeys(keys))
-    return url, dedup_keys, referer
+    return url, dedup_keys, referer, cookie
 
 
 def sanitize_filename(name: str) -> str:
@@ -141,7 +304,7 @@ def format_hms(total_seconds: int) -> str:
     return f"{h:02d}:{m:02d}:{s:02d}"
 
 
-def run_n_m3u8dl(url: str, keys: list[str], out_dir: str, save_name: str, duration_sec: int, referer: str = "") -> int:
+def run_n_m3u8dl(url: str, keys: list[str], out_dir: str, save_name: str, duration_sec: int, referer: str = "", cookie: str = "") -> int:
     re_bin = shutil.which("N_m3u8DL-RE")
     if not re_bin:
         print("N_m3u8DL-RE not found in PATH")
@@ -164,6 +327,8 @@ def run_n_m3u8dl(url: str, keys: list[str], out_dir: str, save_name: str, durati
         cmd.extend(["-H", f"Referer: {referer}"])
         if origin:
             cmd.extend(["-H", f"Origin: {origin}"])
+    if cookie:
+        cmd.extend(["-H", f"Cookie: {cookie}"])
     for k in keys:
         cmd.extend(["--key", k])
     print("Starting N_m3u8DL-RE recording...")
@@ -171,7 +336,7 @@ def run_n_m3u8dl(url: str, keys: list[str], out_dir: str, save_name: str, durati
     return proc.returncode
 
 
-def run_ffmpeg(url: str, out_path: str, duration_sec: int, referer: str = "") -> int:
+def run_ffmpeg(url: str, out_path: str, duration_sec: int, referer: str = "", cookie: str = "") -> int:
     hdr_lines = []
     if referer:
         p = urllib.parse.urlparse(referer)
@@ -179,6 +344,8 @@ def run_ffmpeg(url: str, out_path: str, duration_sec: int, referer: str = "") ->
         hdr_lines.append(f"Referer: {referer}")
         if origin:
             hdr_lines.append(f"Origin: {origin}")
+    if cookie:
+        hdr_lines.append(f"Cookie: {cookie}")
     cmd = [
         "ffmpeg", "-y",
         "-user_agent", UA,
@@ -218,7 +385,7 @@ def main():
     dur_min = max(1, min(335, dur_min))
     duration_sec = dur_min * 60
 
-    stream_url, drm_keys, referer = unwrap_stream_and_keys(raw_url, raw_key)
+    stream_url, drm_keys, referer, cookie = unwrap_stream_and_keys(raw_url, raw_key)
     ist_tz = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
     ts = datetime.datetime.now(ist_tz).strftime("%d%b_%I-%M%p")
     run_num = os.environ.get("RUN_NUMBER", "").strip()
@@ -235,15 +402,15 @@ def main():
 
     is_mpd = bool(re.search(r"\.mpd(\?|$|#)", stream_url, re.I)) or len(drm_keys) > 0
     if is_mpd:
-        rc = run_n_m3u8dl(stream_url, drm_keys, out_dir, save_name, duration_sec, referer)
+        rc = run_n_m3u8dl(stream_url, drm_keys, out_dir, save_name, duration_sec, referer, cookie)
         if rc != 0 and not drm_keys:
             print(f"N_m3u8DL-RE exited {rc}, falling back to ffmpeg...")
-            rc = run_ffmpeg(stream_url, out_mp4, duration_sec, referer)
+            rc = run_ffmpeg(stream_url, out_mp4, duration_sec, referer, cookie)
     else:
-        rc = run_ffmpeg(stream_url, out_mp4, duration_sec, referer)
+        rc = run_ffmpeg(stream_url, out_mp4, duration_sec, referer, cookie)
         if rc != 0:
             print(f"ffmpeg exited {rc}, falling back to N_m3u8DL-RE...")
-            rc = run_n_m3u8dl(stream_url, drm_keys, out_dir, save_name, duration_sec, referer)
+            rc = run_n_m3u8dl(stream_url, drm_keys, out_dir, save_name, duration_sec, referer, cookie)
 
     # Remux any .ts / .mkv output into clean .mp4 before uploading to Google Drive
     for fname in sorted(os.listdir(out_dir)):

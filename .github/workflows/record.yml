@@ -57,11 +57,13 @@ jobs:
           if [ -n "$STREAM_URL" ]; then echo "::add-mask::$STREAM_URL"; fi
           if [ -n "$DRM_KEY" ]; then echo "::add-mask::$DRM_KEY"; fi
 
-      - name: Install ffmpeg, rclone, and N_m3u8DL-RE
+      - name: Install ffmpeg, rclone, Playwright Chromium, and N_m3u8DL-RE
         shell: bash
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg rclone curl unzip python3-requests
+          sudo apt-get install -y -qq ffmpeg rclone curl unzip python3-requests python3-pip
+          pip3 install --break-system-packages -q playwright || pip3 install -q playwright
+          python3 -m playwright install chromium --with-deps || python3 -m playwright install chromium
           mkdir -p "$HOME/bin"
           RE_URL=$(curl -s https://api.github.com/repos/nilaoda/N_m3u8DL-RE/releases/latest | grep -oE 'https://[^"]+linux-x64[^"]+\.tar\.gz' | head -n 1 || true)
           if [ -n "$RE_URL" ]; then
