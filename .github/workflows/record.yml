@@ -74,6 +74,7 @@ jobs:
           DRM_KEY: ${{ inputs.drm_key }}
           REC_TITLE: ${{ inputs.title }}
           DURATION_MIN: ${{ inputs.duration_minutes }}
+          RUN_NUMBER: ${{ github.run_number }}
         run: |
           mkdir -p recordings
           python3 scripts/record_stream.py

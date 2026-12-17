@@ -219,9 +219,14 @@ def main():
     duration_sec = dur_min * 60
 
     stream_url, drm_keys, referer = unwrap_stream_and_keys(raw_url, raw_key)
-    ts = datetime.datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+    ist_tz = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+    ts = datetime.datetime.now(ist_tz).strftime("%d%b_%I-%M%p")
+    run_num = os.environ.get("RUN_NUMBER", "").strip()
     safe_title = sanitize_filename(title)
-    save_name = f"{safe_title}_{ts}"
+    if run_num:
+        save_name = f"{run_num}_{safe_title}_{ts}" if safe_title != "Live_Match" else f"{run_num}_{ts}"
+    else:
+        save_name = f"{safe_title}_{ts}"
     out_dir = os.path.abspath("recordings")
     os.makedirs(out_dir, exist_ok=True)
     out_mp4 = os.path.join(out_dir, f"{save_name}.mp4")
