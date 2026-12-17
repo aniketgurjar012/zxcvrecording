@@ -174,8 +174,18 @@ def resolve_via_playwright(target_url: str) -> tuple[str, list[str], str, str]:
             except Exception:
                 pass
 
-            # Wait up to 12 seconds for JS player to request .m3u8 / .mpd
-            for _ in range(24):
+            # Click play button if player waits for user gesture
+            for sel in ("#centerPlay", "#playBtn", ".play-button", "button[aria-label*='Play' i]", "video", "#player"):
+                try:
+                    el = page.query_selector(sel)
+                    if el:
+                        el.click(timeout=1000)
+                        break
+                except Exception:
+                    pass
+
+            # Wait up to 15 seconds for JS player to request .m3u8 / .mpd
+            for _ in range(30):
                 if found_media:
                     break
                 page.wait_for_timeout(500)
@@ -309,30 +319,38 @@ def run_n_m3u8dl(url: str, keys: list[str], out_dir: str, save_name: str, durati
     if not re_bin:
         print("N_m3u8DL-RE not found in PATH")
         return 127
-    cmd = [
+    base_cmd = [
         re_bin,
         url,
         "--save-dir", out_dir,
         "--save-name", save_name,
+        "--auto-select",
         "--live-real-time-merge",
-        "--live-pipe-mux",
         "--live-record-limit", format_hms(duration_sec),
         "-M", "format=mp4",
         "--no-log",
         "-H", f"User-Agent: {UA}",
     ]
+    if keys:
+        base_cmd.extend(["--decryption-engine", "FFMPEG"])
     if referer:
         p = urllib.parse.urlparse(referer)
         origin = f"{p.scheme}://{p.netloc}" if p.scheme and p.netloc else ""
-        cmd.extend(["-H", f"Referer: {referer}"])
+        base_cmd.extend(["-H", f"Referer: {referer}"])
         if origin:
-            cmd.extend(["-H", f"Origin: {origin}"])
+            base_cmd.extend(["-H", f"Origin: {origin}"])
     if cookie:
-        cmd.extend(["-H", f"Cookie: {cookie}"])
+        base_cmd.extend(["-H", f"Cookie: {cookie}"])
     for k in keys:
-        cmd.extend(["--key", k])
-    print("Starting N_m3u8DL-RE recording...")
-    proc = subprocess.run(cmd)
+        base_cmd.extend(["--key", k])
+
+    print("Starting N_m3u8DL-RE recording (live-pipe-mux)...")
+    proc = subprocess.run(base_cmd + ["--live-pipe-mux"])
+    if proc.returncode != 0:
+        has_file = any(f.endswith((".mp4", ".ts", ".mkv")) and os.path.getsize(os.path.join(out_dir, f)) > 10240 for f in os.listdir(out_dir))
+        if not has_file:
+            print(f"N_m3u8DL-RE pipe-mux exited {proc.returncode}, retrying standard live merge...")
+            proc = subprocess.run(base_cmd)
     return proc.returncode
 
 
