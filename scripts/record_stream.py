@@ -76,31 +76,33 @@ def resolve_json_channel_apis(url: str) -> tuple[str, list[str], str]:
         if not cid:
             return "", [], ""
 
-        # 1. Check sonujson-v7/Data/sports.json (ci365, sonucdn-v5)
-        if any(d in url.lower() for d in ("ci365", "sonucdn", "sonujson", "star", "jio")):
-            try:
-                r = requests.get("https://sonujson-v7.pages.dev/Data/sports.json", headers={"User-Agent": UA}, timeout=10)
-                if r.ok:
-                    data = r.json()
-                    items = data if isinstance(data, list) else (data.get("channels") or data.get("streams") or data.get("data") or [])
-                    for it in items:
-                        it_id = str(it.get("id") or it.get("channel_id") or "").strip()
-                        if it_id.lower() == cid.lower():
-                            s_url = (it.get("stream_url") or it.get("url") or "").strip()
-                            cookie = (it.get("cookie") or "").strip()
-                            keys = []
-                            if isinstance(it.get("sonuxs"), list):
-                                for k in it["sonuxs"]:
-                                    keys.extend(extract_drm_keys(str(k)))
-                            if it.get("key_id") and it.get("key"):
-                                keys.extend(extract_drm_keys(f"{it['key_id']}:{it['key']}"))
-                            if it.get("drm_key"):
-                                keys.extend(extract_drm_keys(str(it["drm_key"])))
-                            if s_url:
-                                print(f"Resolved via sports.json ({it_id}): {len(keys)} DRM keys, cookie={bool(cookie)}")
-                                return s_url, list(dict.fromkeys(keys)), cookie
-            except Exception as e:
-                print(f"sports.json lookup warning: {e}")
+        # 1. Check sonujson-v7/Data/sports.json & sportlink-tv11.pages.dev/sports.json
+        if any(d in url.lower() for d in ("ci365", "sonucdn", "sonujson", "sportlink", "star", "jio")):
+            for sports_api in ("https://sonujson-v7.pages.dev/Data/sports.json", "https://sportlink-tv11.pages.dev/sports.json"):
+                try:
+                    r = requests.get(sports_api, headers={"User-Agent": UA}, timeout=10)
+                    if r.ok:
+                        data = r.json()
+                        items = data if isinstance(data, list) else (data.get("channels") or data.get("streams") or data.get("data") or [])
+                        for it in items:
+                            it_id = str(it.get("id") or it.get("channel_id") or "").strip()
+                            if it_id.lower() == cid.lower():
+                                s_url = (it.get("stream_url") or it.get("url") or "").strip()
+                                cookie = (it.get("cookie") or "").strip()
+                                keys = []
+                                for arr_key in ("sonuxs", "sportlink", "keys"):
+                                    if isinstance(it.get(arr_key), list):
+                                        for k in it[arr_key]:
+                                            keys.extend(extract_drm_keys(str(k)))
+                                if it.get("key_id") and it.get("key"):
+                                    keys.extend(extract_drm_keys(f"{it['key_id']}:{it['key']}"))
+                                if it.get("drm_key"):
+                                    keys.extend(extract_drm_keys(str(it["drm_key"])))
+                                if s_url:
+                                    print(f"Resolved via sports.json ({it_id}): {len(keys)} DRM keys, cookie={bool(cookie)}")
+                                    return s_url, list(dict.fromkeys(keys)), cookie
+                except Exception as e:
+                    print(f"sports.json lookup warning: {e}")
 
         # 2. Check loura.json / allrounder id.json / fancode.json
         for api_url in ("https://sonujson-v7.pages.dev/loura.json", "https://allrounder2-0.pages.dev/id.json"):
