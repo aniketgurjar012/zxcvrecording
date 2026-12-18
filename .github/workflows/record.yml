@@ -65,17 +65,19 @@ jobs:
           pip3 install --break-system-packages -q playwright || pip3 install -q playwright
           python3 -m playwright install chromium --with-deps || python3 -m playwright install chromium
           mkdir -p "$HOME/bin"
-          RE_URL=$(curl -s https://api.github.com/repos/nilaoda/N_m3u8DL-RE/releases/latest | grep -oE 'https://[^"]+linux-x64[^"]+\.tar\.gz' | head -n 1 || true)
-          if [ -n "$RE_URL" ]; then
-            curl -sL "$RE_URL" -o /tmp/re.tar.gz
-            tar -xzf /tmp/re.tar.gz -C /tmp
-            RE_BIN=$(find /tmp -type f -name "N_m3u8DL-RE*" | head -n 1 || true)
-            if [ -n "$RE_BIN" ]; then
-              chmod +x "$RE_BIN"
-              mv "$RE_BIN" "$HOME/bin/N_m3u8DL-RE"
-            fi
+          RE_URL=$(curl -s -H "Authorization: Bearer ${{ github.token }}" https://api.github.com/repos/nilaoda/N_m3u8DL-RE/releases/latest | grep -oE 'https://[^"]+linux-x64[^"]+\.tar\.gz' | head -n 1 || true)
+          if [ -z "$RE_URL" ]; then
+            RE_URL="https://github.com/nilaoda/N_m3u8DL-RE/releases/download/v0.6.0-beta/N_m3u8DL-RE_v0.6.0-beta_linux-x64_20260629.tar.gz"
+          fi
+          curl -sL "$RE_URL" -o /tmp/re.tar.gz
+          tar -xzf /tmp/re.tar.gz -C /tmp
+          RE_BIN=$(find /tmp -type f -name "N_m3u8DL-RE*" | head -n 1 || true)
+          if [ -n "$RE_BIN" ]; then
+            chmod +x "$RE_BIN"
+            mv "$RE_BIN" "$HOME/bin/N_m3u8DL-RE"
           fi
           echo "$HOME/bin" >> "$GITHUB_PATH"
+          "$HOME/bin/N_m3u8DL-RE" --version || true
           ffmpeg -version | head -n 1
           rclone version | head -n 1
 

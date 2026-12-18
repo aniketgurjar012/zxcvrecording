@@ -172,10 +172,29 @@ def resolve_via_playwright(target_url: str) -> tuple[str, list[str], str, str]:
                 try:
                     u = resp.url
                     ct = (resp.headers.get("content-type") or "").lower()
-                    if any(t in ct for t in ("json", "javascript", "text")) or ".json" in u:
+                    if any(x in ct for x in ("mpegurl", "dash+xml", "vnd.apple")):
+                        if u not in found_media:
+                            found_media.append(u)
+                        req_hdrs = resp.request.headers or {}
+                        nonlocal found_referer, found_cookie
+                        if req_hdrs.get("referer"):
+                            found_referer = req_hdrs["referer"]
+                        if req_hdrs.get("cookie"):
+                            found_cookie = req_hdrs["cookie"]
+                        return
+                    if any(t in ct for t in ("json", "javascript", "text", "octet-stream")) or ".json" in u:
                         if resp.status == 200:
                             body = resp.text()
-                            if body and len(body) < 200000:
+                            if body and len(body) < 250000:
+                                stripped = body.lstrip()
+                                if stripped.startswith("#EXTM3U") or "<MPD" in stripped[:300]:
+                                    if u not in found_media:
+                                        found_media.append(u)
+                                    req_hdrs = resp.request.headers or {}
+                                    if req_hdrs.get("referer"):
+                                        found_referer = req_hdrs["referer"]
+                                    if req_hdrs.get("cookie"):
+                                        found_cookie = req_hdrs["cookie"]
                                 found_keys.extend(extract_drm_keys(body))
                                 for m in re.findall(r"https?://[^\s'\"<>\\]+\.(?:mpd|m3u8)(?:[^\s'\"<>\\]*)?", body, re.I):
                                     clean_m = m.replace("\\/", "/")
@@ -202,8 +221,8 @@ def resolve_via_playwright(target_url: str) -> tuple[str, list[str], str, str]:
                 except Exception:
                     pass
 
-            # Wait up to 15 seconds for JS player to request .m3u8 / .mpd
-            for _ in range(30):
+            # Wait up to 20 seconds for JS/WASM player to request manifest
+            for _ in range(40):
                 if found_media:
                     break
                 page.wait_for_timeout(500)
@@ -372,7 +391,42 @@ def run_n_m3u8dl(url: str, keys: list[str], out_dir: str, save_name: str, durati
     return proc.returncode
 
 
+def pick_best_hls_variant(url: str, referer: str = "", cookie: str = "") -> str:
+    """If HLS master playlist has multiple qualities, return the highest-bandwidth variant URL."""
+    try:
+        hdrs = {"User-Agent": UA}
+        if referer:
+            p = urllib.parse.urlparse(referer)
+            hdrs["Referer"] = referer
+            if p.scheme and p.netloc:
+                hdrs["Origin"] = f"{p.scheme}://{p.netloc}"
+        if cookie:
+            hdrs["Cookie"] = cookie
+        r = requests.get(url, headers=hdrs, timeout=10)
+        if not r.ok or "#EXT-X-STREAM-INF" not in r.text:
+            return url
+        # Do not strip master if it uses separate audio renditions
+        if "#EXT-X-MEDIA:TYPE=AUDIO" in r.text:
+            return url
+        lines = [ln.strip() for ln in r.text.splitlines() if ln.strip()]
+        best_bw = -1
+        best_url = url
+        for i, ln in enumerate(lines):
+            if ln.startswith("#EXT-X-STREAM-INF:") and i + 1 < len(lines) and not lines[i + 1].startswith("#"):
+                bw_m = re.search(r"BANDWIDTH=(\d+)", ln)
+                bw = int(bw_m.group(1)) if bw_m else 0
+                if bw > best_bw:
+                    best_bw = bw
+                    best_url = urllib.parse.urljoin(url, lines[i + 1])
+        if best_url != url:
+            print(f"Selected highest HLS quality (bandwidth={best_bw})")
+        return best_url
+    except Exception:
+        return url
+
+
 def run_ffmpeg(url: str, out_path: str, duration_sec: int, referer: str = "", cookie: str = "") -> int:
+    url = pick_best_hls_variant(url, referer, cookie)
     hdr_lines = []
     if referer:
         p = urllib.parse.urlparse(referer)
