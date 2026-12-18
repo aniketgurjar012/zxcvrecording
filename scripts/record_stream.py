@@ -4,6 +4,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import urllib.parse
@@ -366,6 +367,21 @@ def format_hms(total_seconds: int) -> str:
     return f"{h:02d}:{m:02d}:{s:02d}"
 
 
+def run_with_wall_timeout(cmd: list[str], wall_limit_sec: int) -> int:
+    """Run subprocess with a hard wall-clock limit; sends SIGINT first so MP4/TS finalizes cleanly."""
+    proc = subprocess.Popen(cmd)
+    try:
+        return proc.wait(timeout=wall_limit_sec)
+    except subprocess.TimeoutExpired:
+        print(f"Wall-clock limit ({wall_limit_sec}s) reached, stopping recorder gracefully...")
+        try:
+            proc.send_signal(signal.SIGINT)
+            return proc.wait(timeout=20)
+        except Exception:
+            proc.kill()
+            return proc.wait()
+
+
 def run_n_m3u8dl(url: str, keys: list[str], out_dir: str, save_name: str, duration_sec: int, referer: str = "", cookie: str = "") -> int:
     re_bin = shutil.which("N_m3u8DL-RE")
     if not re_bin:
@@ -396,14 +412,15 @@ def run_n_m3u8dl(url: str, keys: list[str], out_dir: str, save_name: str, durati
     for k in keys:
         base_cmd.extend(["--key", k])
 
+    wall_limit = duration_sec + 90
     print("Starting N_m3u8DL-RE recording (live-pipe-mux)...")
-    proc = subprocess.run(base_cmd + ["--live-pipe-mux"])
-    if proc.returncode != 0:
+    rc = run_with_wall_timeout(base_cmd + ["--live-pipe-mux"], wall_limit)
+    if rc != 0:
         has_file = any(f.endswith((".mp4", ".ts", ".mkv")) and os.path.getsize(os.path.join(out_dir, f)) > 10240 for f in os.listdir(out_dir))
         if not has_file:
-            print(f"N_m3u8DL-RE pipe-mux exited {proc.returncode}, retrying standard live merge...")
-            proc = subprocess.run(base_cmd)
-    return proc.returncode
+            print(f"N_m3u8DL-RE pipe-mux exited {rc}, retrying standard live merge...")
+            rc = run_with_wall_timeout(base_cmd, wall_limit)
+    return rc
 
 
 def pick_best_hls_variant(url: str, referer: str = "", cookie: str = "") -> str:
@@ -469,8 +486,7 @@ def run_ffmpeg(url: str, out_path: str, duration_sec: int, referer: str = "", co
         out_path,
     ])
     print("Starting ffmpeg recording...")
-    proc = subprocess.run(cmd)
-    return proc.returncode
+    return run_with_wall_timeout(cmd, duration_sec + 60)
 
 
 def main():
