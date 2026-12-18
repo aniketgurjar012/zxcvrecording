@@ -137,12 +137,17 @@ jobs:
           fi
 
           FOLDER_NAME="${GDRIVE_FOLDER:-CricfreexRecordings}"
+          # Guarantee no .ts/.mkv/.webm ever uploads without MP4 conversion
+          for leftover in $(find recordings -type f \( -name "*.ts" -o -name "*.mkv" -o -name "*.webm" \) -size +10k || true); do
+            mp4_out="${leftover%.*}.mp4"
+            ffmpeg -y -fflags +genpts+discardcorrupt -err_detect ignore_err -i "$leftover" -c copy -movflags +faststart "$mp4_out" \
+              || ffmpeg -y -fflags +genpts+discardcorrupt -err_detect ignore_err -i "$leftover" -c:v libx264 -preset veryfast -crf 20 -c:a aac -b:a 192k -movflags +faststart "$mp4_out" \
+              || true
+            if [ -s "$mp4_out" ]; then rm -f "$leftover"; fi
+          done
           FILES=$(find recordings -type f -name "*.mp4" -size +10k || true)
           if [ -z "$FILES" ]; then
-            FILES=$(find recordings -type f \( -name "*.ts" -o -name "*.mkv" \) -size +10k || true)
-          fi
-          if [ -z "$FILES" ]; then
-            echo "No pending files left to upload (already uploaded live or recording failed)."
+            echo "No pending MP4 files left to upload (already uploaded live or recording failed)."
             exit 0
           fi
 

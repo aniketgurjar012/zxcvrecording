@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.parse
 import requests
 
@@ -649,6 +650,7 @@ def remux_dir_to_mp4(target_dir: str) -> list[str]:
                             ["ffmpeg", "-y", "-fflags", "+genpts", "-err_detect", "ignore_err", "-i", src_path, "-c", "copy", "-movflags", "+faststart", mp4_target],
                             ["ffmpeg", "-y", "-fflags", "+genpts", "-err_detect", "ignore_err", "-i", src_path, "-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", mp4_target],
                             ["ffmpeg", "-y", "-fflags", "+genpts", "-err_detect", "ignore_err", "-i", src_path, "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", mp4_target],
+                            ["ffmpeg", "-y", "-fflags", "+genpts+discardcorrupt", "-err_detect", "ignore_err", "-i", src_path, "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", mp4_target],
                         ]
                     for cmd_remux in attempts:
                         remux = subprocess.run(cmd_remux)
@@ -924,20 +926,94 @@ def record_single_segment(stream_url: str, drm_keys: list[str], referer: str, co
     return rc, mp4s
 
 
-def run_chunk_worker(stream_url: str, drm_keys: list[str], referer: str, cookie: str, raw_url: str, raw_key: str, out_dir: str, part_dir: str, save_name: str, seg_sec: int, part_idx: int, state: dict, upload_threads: list):
-    """Record a single chunk, remux to MP4, and upload live to Google Drive."""
-    rc, mp4s = record_single_segment(stream_url, drm_keys, referer, cookie, part_dir, save_name, seg_sec, raw_url)
-    if not mp4s:
-        print(f"Part {part_idx} produced no file (exit {rc}), refreshing stream URL and retrying once...")
-        u2, k2, r2, c2 = unwrap_stream_and_keys(raw_url, raw_key)
-        rc, mp4s = record_single_segment(u2, k2, r2, c2, part_dir, save_name, seg_sec, raw_url)
-    if mp4s:
-        state["any_recorded"] = True
+def concat_mp4_parts(mp4_list: list[str], final_mp4: str) -> list[str]:
+    """Concatenate multiple sub-part MP4s (from mid-chunk stream drops) into one clean MP4."""
+    if len(mp4_list) <= 1:
+        if len(mp4_list) == 1 and mp4_list[0] != final_mp4:
+            shutil.move(mp4_list[0], final_mp4)
+            return [final_mp4]
+        return mp4_list
+
+    list_file = final_mp4 + ".concat.txt"
+    try:
+        with open(list_file, "w", encoding="utf-8") as fh:
+            for p in mp4_list:
+                safe_p = p.replace("'", "'\\''")
+                fh.write(f"file '{safe_p}'\n")
+        res = subprocess.run([
+            "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", list_file,
+            "-c", "copy", "-movflags", "+faststart", final_mp4,
+        ])
+        if res.returncode == 0 and os.path.exists(final_mp4) and os.path.getsize(final_mp4) > 10240:
+            for p in mp4_list:
+                if p != final_mp4 and os.path.exists(p):
+                    os.remove(p)
+            return [final_mp4]
+    except Exception as e:
+        print(f"Concat warning: {e}")
+    finally:
+        if os.path.exists(list_file):
+            os.remove(list_file)
+    return mp4_list
+
+
+def run_chunk_worker(stream_ctx: dict, raw_url: str, raw_key: str, is_wasm_player: bool, out_dir: str, part_dir: str, save_name: str, seg_sec: int, part_idx: int, state: dict, upload_threads: list):
+    """Record full seg_sec wall-clock duration (auto-resuming on early drops/expired tokens), remux to MP4, and upload live."""
+    os.makedirs(part_dir, exist_ok=True)
+    deadline = time.time() + seg_sec
+    sub_idx = 0
+    collected_mp4s = []
+
+    while True:
+        rem_sec = int(deadline - time.time())
+        if rem_sec < 12:
+            break
+        sub_idx += 1
+        sub_dir = os.path.join(part_dir, f"sub_{sub_idx}")
+        sub_name = f"{save_name}_s{sub_idx}"
+
+        with stream_ctx["lock"]:
+            cur_url = stream_ctx["url"]
+            cur_keys = list(stream_ctx["keys"])
+            cur_ref = stream_ctx["referer"]
+            cur_cookie = stream_ctx["cookie"]
+
+        rc, mp4s = record_single_segment(cur_url, cur_keys, cur_ref, cur_cookie, sub_dir, sub_name, rem_sec, raw_url)
         for p in mp4s:
-            final_p = os.path.join(out_dir, os.path.basename(p))
-            if p != final_p:
-                shutil.move(p, final_p)
-            t = threading.Thread(target=upload_to_gdrive_now, args=(final_p,), daemon=False)
+            dest_sub = os.path.join(part_dir, os.path.basename(p))
+            shutil.move(p, dest_sub)
+            collected_mp4s.append(dest_sub)
+        shutil.rmtree(sub_dir, ignore_errors=True)
+
+        # If we still have significant time left in this chunk, stream dropped or token expired -> refresh and resume!
+        rem_after = int(deadline - time.time())
+        if rem_after >= 15:
+            print(f"Part {part_idx} sub_{sub_idx} ended early (exit {rc}, {rem_after}s left). Refreshing stream & resuming...")
+            if not is_wasm_player:
+                try:
+                    u2, k2, r2, c2 = unwrap_stream_and_keys(raw_url, raw_key)
+                    with stream_ctx["lock"]:
+                        stream_ctx["url"] = u2
+                        stream_ctx["keys"] = k2
+                        stream_ctx["referer"] = r2
+                        stream_ctx["cookie"] = c2
+                        stream_ctx["last_resolved"] = time.time()
+                except Exception as e:
+                    print(f"Token refresh warning: {e}")
+            time.sleep(3)
+        else:
+            break
+
+    final_mp4 = os.path.join(part_dir, f"{save_name}.mp4")
+    final_list = concat_mp4_parts(collected_mp4s, final_mp4)
+
+    if final_list:
+        state["any_recorded"] = True
+        for p in final_list:
+            dest_p = os.path.join(out_dir, os.path.basename(p))
+            if p != dest_p:
+                shutil.move(p, dest_p)
+            t = threading.Thread(target=upload_to_gdrive_now, args=(dest_p,), daemon=False)
             t.start()
             upload_threads.append(t)
     shutil.rmtree(part_dir, ignore_errors=True)
@@ -996,15 +1072,22 @@ def main():
             trigger_next_chain_job(raw_url, raw_key, title, remaining_after_job, chunk_min, part_idx + 1)
         return
 
-    # Chunked mode with ~12s overlap between consecutive parts so ZERO seconds are missed
-    stream_url, drm_keys, referer, cookie = (raw_url, extract_drm_keys(raw_key), "", "") if is_wasm_player else unwrap_stream_and_keys(raw_url, raw_key)
+    # Chunked mode with ~12s overlap between consecutive parts and auto-resume on stream drops
+    init_url, init_keys, init_ref, init_cookie = (raw_url, extract_drm_keys(raw_key), "", "") if is_wasm_player else unwrap_stream_and_keys(raw_url, raw_key)
+    stream_ctx = {
+        "url": init_url,
+        "keys": init_keys,
+        "referer": init_ref,
+        "cookie": init_cookie,
+        "last_resolved": time.time(),
+        "lock": threading.Lock(),
+    }
     overlap_sec = 12 if chunk_min >= 2 else 0
     print(f"Title: {safe_title} | Chunk Mode: {chunk_min} min parts ({overlap_sec}s overlap) | Job Budget: {job_budget_min} min | Total Requested: {total_dur_min} min")
     minutes_left = job_budget_min
     upload_threads = []
     rec_threads = []
     state = {"any_recorded": False}
-    last_resolve_time = datetime.datetime.utcnow()
 
     while minutes_left > 0:
         seg_min = min(chunk_min, minutes_left)
@@ -1014,16 +1097,24 @@ def main():
         save_name = f"{part_prefix}_{safe_title}_{ts}" if safe_title != "Live_Match" else f"{part_prefix}_{ts}"
         part_dir = os.path.join(out_dir, f"part_{part_idx}")
 
-        # Refresh stream token every ~90 min for expiring URLs (kpores, ehgembxe, rigiy, trendy*)
-        if (datetime.datetime.utcnow() - last_resolve_time).total_seconds() > 5400:
+        # Proactively refresh stream token every ~60 min for expiring URLs (kpores, ehgembxe, etc.)
+        if not is_wasm_player and (time.time() - stream_ctx["last_resolved"]) > 3600:
             print("Refreshing stream token for next chunk...")
-            stream_url, drm_keys, referer, cookie = unwrap_stream_and_keys(raw_url, raw_key)
-            last_resolve_time = datetime.datetime.utcnow()
+            try:
+                u2, k2, r2, c2 = unwrap_stream_and_keys(raw_url, raw_key)
+                with stream_ctx["lock"]:
+                    stream_ctx["url"] = u2
+                    stream_ctx["keys"] = k2
+                    stream_ctx["referer"] = r2
+                    stream_ctx["cookie"] = c2
+                    stream_ctx["last_resolved"] = time.time()
+            except Exception as e:
+                print(f"Proactive token refresh warning: {e}")
 
         print(f"--- Starting Part {part_idx} ({seg_min} min, {overlap_sec}s overlap) -> {save_name}.mp4 ---")
         rt = threading.Thread(
             target=run_chunk_worker,
-            args=(stream_url, drm_keys, referer, cookie, raw_url, raw_key, out_dir, part_dir, save_name, seg_sec, part_idx, state, upload_threads),
+            args=(stream_ctx, raw_url, raw_key, is_wasm_player, out_dir, part_dir, save_name, seg_sec, part_idx, state, upload_threads),
             daemon=False,
         )
         rt.start()
