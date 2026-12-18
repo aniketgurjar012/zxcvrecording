@@ -810,8 +810,8 @@ def record_single_segment(stream_url: str, drm_keys: list[str], referer: str, co
     os.makedirs(part_dir, exist_ok=True)
     out_mp4 = os.path.join(part_dir, f"{save_name}.mp4")
 
-    # WASM-scrambled players (prodigyliquise/ehgembxe/rigiy/trendy*/wixmp segments) must be captured via browser
-    is_wasm_scrambled = any(d in (stream_url + " " + referer + " " + raw_url).lower() for d in ("ehgembxe", "prodigyliquise", "rigiy", "trengdft", "gistero", "trendy", "wixmp"))
+    # WASM-scrambled players (prodigyliquise/ehgembxe/rigiy/trendy*/trend8*/wixmp segments) must be captured via browser
+    is_wasm_scrambled = any(d in (stream_url + " " + referer + " " + raw_url).lower() for d in ("ehgembxe", "prodigyliquise", "rigiy", "trengdft", "gistero", "trendy", "trend8", "wixmp"))
     if is_wasm_scrambled and raw_url.startswith("http"):
         out_webm = os.path.join(part_dir, f"{save_name}.webm")
         rc = record_via_browser_capture(raw_url, out_webm, duration_sec)
@@ -895,7 +895,7 @@ def main():
     safe_title = sanitize_filename(title)
 
     # Skip slow Playwright sniff if URL is a WASM-scrambled player (captured directly via Browser MediaRecorder)
-    is_wasm_player = any(d in raw_url.lower() for d in ("ehgembxe", "prodigyliquise", "rigiy", "trengdft", "gistero", "trendy"))
+    is_wasm_player = any(d in raw_url.lower() for d in ("ehgembxe", "prodigyliquise", "rigiy", "trengdft", "gistero", "trendy", "trend8"))
 
     # Single-file mode (chunk_minutes == 0)
     if chunk_min == 0:
