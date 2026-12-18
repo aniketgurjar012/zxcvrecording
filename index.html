@@ -110,15 +110,24 @@
           <input type="text" id="title" value="Live_Match" placeholder="IND_vs_AUS" />
         </div>
         <div>
-          <label for="duration">Duration Limit</label>
+          <label for="duration">Total Duration</label>
           <select id="duration">
             <option value="60">1 Hour (60 min)</option>
             <option value="180">3 Hours (180 min)</option>
             <option value="300" selected>5 Hours (300 min)</option>
-            <option value="335">5h 35m Max (335 min)</option>
+            <option value="720">12 Hours (720 min, auto-chain)</option>
+            <option value="1440">24 Hours (1440 min, auto-chain)</option>
           </select>
         </div>
       </div>
+
+      <label for="chunkMinutes">Split into Separate MP4 Videos (Live Upload)</label>
+      <select id="chunkMinutes">
+        <option value="0">Single Video (No split)</option>
+        <option value="5">Every 5 Minutes</option>
+        <option value="30" selected>Every 30 Minutes</option>
+        <option value="60">Every 60 Minutes (1 Hour)</option>
+      </select>
 
       <div class="row">
         <div>
@@ -211,6 +220,7 @@
       const drmKey = $("drmKey").value.trim();
       const title = $("title").value.trim() || "Live_Match";
       const duration = $("duration").value;
+      const chunkMinutes = $("chunkMinutes") ? $("chunkMinutes").value : "0";
       const gdriveFolder = $("gdriveFolder").value.trim() || "CricfreexRecordings";
       const gdriveRemote = $("gdriveRemote") ? $("gdriveRemote").value.trim() : "";
 
@@ -236,6 +246,7 @@
               drm_key: drmKey,
               title: title,
               duration_minutes: duration,
+              chunk_minutes: chunkMinutes,
               gdrive_folder: gdriveFolder,
               gdrive_remote: gdriveRemote
             }

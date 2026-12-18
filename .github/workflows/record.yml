@@ -18,9 +18,14 @@ on:
         default: "Live_Match"
         type: string
       duration_minutes:
-        description: "Max recording duration in minutes (max 335 = 5h 35m)"
+        description: "Total recording minutes (up to 325 per job; 326-1440 auto-chains if GH_RECORD_PAT secret is set)"
         required: false
         default: "300"
+        type: string
+      chunk_minutes:
+        description: "Split into separate MP4 parts every N minutes (e.g. 5, 30, 60; 0 = single video)"
+        required: false
+        default: "0"
         type: string
       gdrive_folder:
         description: "Google Drive folder name"
@@ -31,6 +36,11 @@ on:
         description: "Optional rclone remote name (e.g. gdrive1 or gdrive2; blank = auto)"
         required: false
         default: ""
+        type: string
+      part_offset:
+        description: "Internal part start index (leave 1)"
+        required: false
+        default: "1"
         type: string
 
 jobs:
@@ -81,7 +91,7 @@ jobs:
           ffmpeg -version | head -n 1
           rclone version | head -n 1
 
-      - name: Record live stream
+      - name: Record live stream (with live chunk upload & auto-chain)
         id: record
         shell: bash
         env:
@@ -89,12 +99,19 @@ jobs:
           DRM_KEY: ${{ inputs.drm_key }}
           REC_TITLE: ${{ inputs.title }}
           DURATION_MIN: ${{ inputs.duration_minutes }}
+          CHUNK_MIN: ${{ inputs.chunk_minutes }}
+          PART_OFFSET: ${{ inputs.part_offset }}
           RUN_NUMBER: ${{ github.run_number }}
+          RCLONE_CONF_DATA: ${{ secrets.GDRIVE_RCLONE_CONF }}
+          GDRIVE_FOLDER: ${{ inputs.gdrive_folder }}
+          GDRIVE_REMOTE: ${{ inputs.gdrive_remote }}
+          GH_RECORD_PAT: ${{ secrets.GH_RECORD_PAT }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           mkdir -p recordings
           xvfb-run -a python3 -u scripts/record_stream.py
 
-      - name: Upload recording to Google Drive
+      - name: Upload remaining recordings to Google Drive
         if: always()
         shell: bash
         env:
@@ -103,7 +120,7 @@ jobs:
           GDRIVE_REMOTE: ${{ inputs.gdrive_remote }}
         run: |
           if [ -z "$RCLONE_CONF_DATA" ]; then
-            echo "::error::GDRIVE_RCLONE_CONF secret is not set! Add your rclone.conf contents in Repo Settings -> Secrets -> Actions."
+            echo "::error::GDRIVE_RCLONE_CONF secret is not set!"
             exit 1
           fi
 
@@ -113,8 +130,8 @@ jobs:
             FILES=$(find recordings -type f \( -name "*.ts" -o -name "*.mkv" \) -size +10k || true)
           fi
           if [ -z "$FILES" ]; then
-            echo "::warning::No recorded video file found to upload."
-            exit 1
+            echo "No pending files left to upload (already uploaded live or recording failed)."
+            exit 0
           fi
 
           CONF_FILE=$(mktemp)
@@ -125,7 +142,7 @@ jobs:
           fi
           if [ -z "$REMOTE_NAME" ]; then REMOTE_NAME="gdrive"; fi
 
-          echo "Uploading recorded file(s) to ${REMOTE_NAME}:${FOLDER_NAME}/ ..."
+          echo "Uploading remaining file(s) to ${REMOTE_NAME}:${FOLDER_NAME}/ ..."
           for f in $FILES; do
             ls -lh "$f"
             rclone copy "$f" "${REMOTE_NAME}:${FOLDER_NAME}/" --config "$CONF_FILE" --drive-chunk-size 64M --transfers 2 --stats 15s -v

@@ -7,6 +7,8 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
+import threading
 import urllib.parse
 import requests
 
@@ -490,62 +492,14 @@ def run_ffmpeg(url: str, out_path: str, duration_sec: int, referer: str = "", co
     return run_with_wall_timeout(cmd, duration_sec + 60)
 
 
-def main():
-    raw_url = os.environ.get("STREAM_URL", "").strip()
-    raw_key = os.environ.get("DRM_KEY", "").strip()
-    title = os.environ.get("REC_TITLE", "Live_Match").strip()
-    dur_min_str = os.environ.get("DURATION_MIN", "300").strip()
-
-    if not raw_url:
-        print("ERROR: STREAM_URL is empty")
-        sys.exit(1)
-
-    try:
-        dur_min = int(float(dur_min_str))
-    except ValueError:
-        dur_min = 300
-    dur_min = max(1, min(335, dur_min))
-    duration_sec = dur_min * 60
-
-    stream_url, drm_keys, referer, cookie = unwrap_stream_and_keys(raw_url, raw_key)
-    ist_tz = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
-    ts = datetime.datetime.now(ist_tz).strftime("%d%b_%I-%M%p")
-    run_num = os.environ.get("RUN_NUMBER", "").strip()
-    safe_title = sanitize_filename(title)
-    if run_num:
-        save_name = f"{run_num}_{safe_title}_{ts}" if safe_title != "Live_Match" else f"{run_num}_{ts}"
-    else:
-        save_name = f"{safe_title}_{ts}"
-    out_dir = os.path.abspath("recordings")
-    os.makedirs(out_dir, exist_ok=True)
-    out_mp4 = os.path.join(out_dir, f"{save_name}.mp4")
-
-    print(f"Title: {safe_title} | Max Duration: {dur_min} min ({format_hms(duration_sec)}) | DRM Keys: {len(drm_keys)}")
-
-    is_mpd = bool(re.search(r"\.mpd(\?|$|#)", stream_url, re.I)) or len(drm_keys) > 0
-    needs_re = False
-    if not is_mpd:
-        best_url, needs_re = pick_best_hls_variant(stream_url, referer, cookie)
-        stream_url = best_url
-
-    if is_mpd or needs_re:
-        rc = run_n_m3u8dl(stream_url, drm_keys, out_dir, save_name, duration_sec, referer, cookie)
-        if rc != 0 and not drm_keys:
-            print(f"N_m3u8DL-RE exited {rc}, falling back to ffmpeg...")
-            rc = run_ffmpeg(stream_url, out_mp4, duration_sec, referer, cookie)
-    else:
-        rc = run_ffmpeg(stream_url, out_mp4, duration_sec, referer, cookie)
-        if rc != 0:
-            print(f"ffmpeg exited {rc}, falling back to N_m3u8DL-RE...")
-            rc = run_n_m3u8dl(stream_url, drm_keys, out_dir, save_name, duration_sec, referer, cookie)
-
-    # Remux ANY .ts / .mkv output (including subdirectories) into clean .mp4
-    for root, _, files in os.walk(out_dir):
+def remux_dir_to_mp4(target_dir: str) -> list[str]:
+    """Remux any .ts/.mkv files under target_dir into clean .mp4 and return list of .mp4 paths."""
+    for root, _, files in os.walk(target_dir):
         for fname in sorted(files):
             if fname.endswith((".ts", ".mkv")):
                 src_path = os.path.join(root, fname)
                 if os.path.getsize(src_path) > 10240:
-                    mp4_target = os.path.join(out_dir, os.path.splitext(fname)[0] + ".mp4")
+                    mp4_target = os.path.join(target_dir, os.path.splitext(fname)[0] + ".mp4")
                     print(f"Remuxing {fname} -> {os.path.basename(mp4_target)} ...")
                     attempts = [
                         ["ffmpeg", "-y", "-fflags", "+genpts", "-err_detect", "ignore_err", "-i", src_path, "-c", "copy", "-movflags", "+faststart", mp4_target],
@@ -558,17 +512,229 @@ def main():
                             os.remove(src_path)
                             break
 
-    recorded = []
-    for root, _, files in os.walk(out_dir):
-        for f in files:
+    mp4s = []
+    for root, _, files in os.walk(target_dir):
+        for f in sorted(files):
             p = os.path.join(root, f)
-            if f.endswith((".mp4", ".ts", ".mkv")) and os.path.getsize(p) > 10240:
-                recorded.append(f)
-    if not recorded:
-        print(f"ERROR: Recording failed (exit {rc}) and no output file was created.")
+            if f.endswith(".mp4") and os.path.getsize(p) > 10240:
+                mp4s.append(p)
+    return mp4s
+
+
+def upload_to_gdrive_now(file_path: str) -> bool:
+    """Upload a finished MP4 file to Google Drive via rclone and delete local copy on success."""
+    conf_data = os.environ.get("RCLONE_CONF_DATA", "").strip()
+    if not conf_data or not shutil.which("rclone") or not os.path.exists(file_path):
+        return False
+
+    folder_name = os.environ.get("GDRIVE_FOLDER", "CricfreexRecordings").strip() or "CricfreexRecordings"
+    remote_name = os.environ.get("GDRIVE_REMOTE", "").strip()
+    if not remote_name:
+        m = re.search(r"^\[([^\]]+)\]", conf_data, re.M)
+        remote_name = m.group(1).strip() if m else "gdrive"
+
+    tmp_conf = None
+    try:
+        fd, tmp_conf = tempfile.mkstemp(prefix="rc_", suffix=".conf")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(conf_data + "\n")
+        dest = f"{remote_name}:{folder_name}/"
+        print(f"[Live Upload] Uploading {os.path.basename(file_path)} -> {dest} ...")
+        res = subprocess.run([
+            "rclone", "copy", file_path, dest,
+            "--config", tmp_conf,
+            "--drive-chunk-size", "64M",
+            "--transfers", "2",
+            "--stats", "20s",
+        ])
+        if res.returncode == 0:
+            print(f"[Live Upload] Uploaded {os.path.basename(file_path)} successfully!")
+            try:
+                os.remove(file_path)
+            except Exception:
+                pass
+            return True
+        print(f"[Live Upload] rclone exited {res.returncode} for {os.path.basename(file_path)}")
+        return False
+    except Exception as e:
+        print(f"[Live Upload] Warning: {e}")
+        return False
+    finally:
+        if tmp_conf and os.path.exists(tmp_conf):
+            try:
+                os.remove(tmp_conf)
+            except Exception:
+                pass
+
+
+def trigger_next_chain_job(raw_url: str, raw_key: str, title: str, remaining_min: int, chunk_min: int, next_part: int):
+    """Trigger the next 5-hour GitHub Actions job automatically for 12h/24h continuous recording."""
+    pat = os.environ.get("GH_RECORD_PAT", "").strip()
+    repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    if not pat or not repo:
+        print(f"Auto-chain skipped ({remaining_min} min left): add GH_RECORD_PAT secret to auto-continue past 5h.")
+        return
+    try:
+        api = f"https://api.github.com/repos/{repo}/actions/workflows/record.yml/dispatches"
+        payload = {
+            "ref": "main",
+            "inputs": {
+                "stream_url": raw_url,
+                "drm_key": raw_key,
+                "title": title,
+                "duration_minutes": str(remaining_min),
+                "chunk_minutes": str(chunk_min),
+                "gdrive_folder": os.environ.get("GDRIVE_FOLDER", "CricfreexRecordings"),
+                "gdrive_remote": os.environ.get("GDRIVE_REMOTE", ""),
+                "part_offset": str(next_part),
+            },
+        }
+        r = requests.post(
+            api,
+            headers={"Accept": "application/vnd.github+json", "Authorization": f"Bearer {pat}"},
+            json=payload,
+            timeout=15,
+        )
+        if r.status_code in (201, 204):
+            print(f"Auto-chained next job! Remaining: {remaining_min} min (starting at Part {next_part})")
+        else:
+            print(f"Auto-chain dispatch failed ({r.status_code}): {r.text[:200]}")
+    except Exception as e:
+        print(f"Auto-chain error: {e}")
+
+
+def record_single_segment(stream_url: str, drm_keys: list[str], referer: str, cookie: str, part_dir: str, save_name: str, duration_sec: int) -> tuple[int, list[str]]:
+    os.makedirs(part_dir, exist_ok=True)
+    out_mp4 = os.path.join(part_dir, f"{save_name}.mp4")
+
+    is_mpd = bool(re.search(r"\.mpd(\?|$|#)", stream_url, re.I)) or len(drm_keys) > 0
+    needs_re = False
+    target_url = stream_url
+    if not is_mpd:
+        target_url, needs_re = pick_best_hls_variant(stream_url, referer, cookie)
+
+    if is_mpd or needs_re:
+        rc = run_n_m3u8dl(target_url, drm_keys, part_dir, save_name, duration_sec, referer, cookie)
+        if rc != 0 and not drm_keys:
+            print(f"N_m3u8DL-RE exited {rc}, falling back to ffmpeg...")
+            rc = run_ffmpeg(target_url, out_mp4, duration_sec, referer, cookie)
+    else:
+        rc = run_ffmpeg(target_url, out_mp4, duration_sec, referer, cookie)
+        if rc != 0:
+            print(f"ffmpeg exited {rc}, falling back to N_m3u8DL-RE...")
+            rc = run_n_m3u8dl(target_url, drm_keys, part_dir, save_name, duration_sec, referer, cookie)
+
+    mp4s = remux_dir_to_mp4(part_dir)
+    return rc, mp4s
+
+
+def main():
+    raw_url = os.environ.get("STREAM_URL", "").strip()
+    raw_key = os.environ.get("DRM_KEY", "").strip()
+    title = os.environ.get("REC_TITLE", "Live_Match").strip()
+    dur_min_str = os.environ.get("DURATION_MIN", "300").strip()
+    chunk_min_str = os.environ.get("CHUNK_MIN", "0").strip()
+    part_offset_str = os.environ.get("PART_OFFSET", "1").strip()
+
+    if not raw_url:
+        print("ERROR: STREAM_URL is empty")
         sys.exit(1)
 
-    print(f"Recording finished: {recorded}")
+    try:
+        total_dur_min = max(1, min(1440, int(float(dur_min_str))))
+    except ValueError:
+        total_dur_min = 300
+    try:
+        chunk_min = max(0, min(300, int(float(chunk_min_str))))
+    except ValueError:
+        chunk_min = 0
+    try:
+        part_idx = max(1, int(float(part_offset_str)))
+    except ValueError:
+        part_idx = 1
+
+    # Max 300 min (5h) per single GitHub job so 360-min timeout leaves buffer for upload & chaining
+    job_budget_min = min(total_dur_min, 325 if chunk_min == 0 else 300)
+    remaining_after_job = total_dur_min - job_budget_min
+
+    out_dir = os.path.abspath("recordings")
+    os.makedirs(out_dir, exist_ok=True)
+    ist_tz = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+    run_num = os.environ.get("RUN_NUMBER", "").strip()
+    safe_title = sanitize_filename(title)
+
+    stream_url, drm_keys, referer, cookie = unwrap_stream_and_keys(raw_url, raw_key)
+
+    # Single-file mode (chunk_minutes == 0)
+    if chunk_min == 0:
+        ts = datetime.datetime.now(ist_tz).strftime("%d%b_%I-%M%p")
+        save_name = f"{run_num}_{safe_title}_{ts}" if (run_num and safe_title != "Live_Match") else (f"{run_num}_{ts}" if run_num else f"{safe_title}_{ts}")
+        print(f"Title: {safe_title} | Single Mode | Max Duration: {job_budget_min} min | DRM Keys: {len(drm_keys)}")
+        rc, mp4s = record_single_segment(stream_url, drm_keys, referer, cookie, out_dir, save_name, job_budget_min * 60)
+        if not mp4s:
+            print(f"ERROR: Recording failed (exit {rc}) and no MP4 output was created.")
+            sys.exit(1)
+        print(f"Recording finished: {[os.path.basename(p) for p in mp4s]}")
+        if remaining_after_job > 0:
+            trigger_next_chain_job(raw_url, raw_key, title, remaining_after_job, chunk_min, part_idx + 1)
+        return
+
+    # Chunked mode (e.g. 5 / 30 / 60 min separate MP4s uploaded live to Google Drive)
+    print(f"Title: {safe_title} | Chunk Mode: {chunk_min} min parts | Job Budget: {job_budget_min} min | Total Requested: {total_dur_min} min")
+    minutes_left = job_budget_min
+    upload_threads = []
+    any_recorded = False
+    last_resolve_time = datetime.datetime.utcnow()
+
+    while minutes_left > 0:
+        seg_min = min(chunk_min, minutes_left)
+        ts = datetime.datetime.now(ist_tz).strftime("%d%b_%I-%M%p")
+        part_prefix = f"{run_num}_P{part_idx}" if run_num else f"P{part_idx}"
+        save_name = f"{part_prefix}_{safe_title}_{ts}" if safe_title != "Live_Match" else f"{part_prefix}_{ts}"
+        part_dir = os.path.join(out_dir, f"part_{part_idx}")
+
+        # Refresh stream token every ~90 min for expiring URLs (kpores, ehgembxe, rigiy, trendy*)
+        if (datetime.datetime.utcnow() - last_resolve_time).total_seconds() > 5400:
+            print("Refreshing stream token for next chunk...")
+            stream_url, drm_keys, referer, cookie = unwrap_stream_and_keys(raw_url, raw_key)
+            last_resolve_time = datetime.datetime.utcnow()
+
+        print(f"--- Recording Part {part_idx} ({seg_min} min) -> {save_name}.mp4 ---")
+        rc, mp4s = record_single_segment(stream_url, drm_keys, referer, cookie, part_dir, save_name, seg_min * 60)
+
+        # If chunk produced nothing, try refreshing the URL once (in case token expired)
+        if not mp4s:
+            print(f"Part {part_idx} produced no file (exit {rc}), refreshing stream URL and retrying once...")
+            stream_url, drm_keys, referer, cookie = unwrap_stream_and_keys(raw_url, raw_key)
+            last_resolve_time = datetime.datetime.utcnow()
+            rc, mp4s = record_single_segment(stream_url, drm_keys, referer, cookie, part_dir, save_name, seg_min * 60)
+
+        if mp4s:
+            any_recorded = True
+            for p in mp4s:
+                final_p = os.path.join(out_dir, os.path.basename(p))
+                if p != final_p:
+                    shutil.move(p, final_p)
+                t = threading.Thread(target=upload_to_gdrive_now, args=(final_p,), daemon=False)
+                t.start()
+                upload_threads.append(t)
+
+        shutil.rmtree(part_dir, ignore_errors=True)
+        minutes_left -= seg_min
+        part_idx += 1
+
+    # Chain next 5-hour job before waiting on final chunk upload if 12h/24h requested
+    if remaining_after_job > 0 and any_recorded:
+        trigger_next_chain_job(raw_url, raw_key, title, remaining_after_job, chunk_min, part_idx)
+
+    for t in upload_threads:
+        t.join(timeout=900)
+
+    if not any_recorded:
+        print("ERROR: All chunks failed and no MP4 output was created.")
+        sys.exit(1)
+
+    print("All chunks processed!")
 
 
 if __name__ == "__main__":
