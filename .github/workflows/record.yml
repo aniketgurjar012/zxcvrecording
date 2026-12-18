@@ -52,7 +52,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Free up runner disk space (~30GB+)
+      - name: Free up runner disk space (only for >3h single-file runs)
+        if: inputs.chunk_minutes == '0' && fromJSON(inputs.duration_minutes) > 180
         shell: bash
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/.ghcup || true

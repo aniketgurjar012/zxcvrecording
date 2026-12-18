@@ -459,6 +459,8 @@ def run_n_m3u8dl(url: str, keys: list[str], out_dir: str, save_name: str, durati
         "--save-dir", out_dir,
         "--save-name", save_name,
         "--auto-select",
+        "-sv", "best",
+        "-sa", "best",
         "--live-real-time-merge",
         "--live-record-limit", format_hms(duration_sec),
         "-M", "format=mp4",
@@ -561,19 +563,25 @@ def run_ffmpeg(url: str, out_path: str, duration_sec: int, referer: str = "", co
 
 
 def remux_dir_to_mp4(target_dir: str) -> list[str]:
-    """Remux any .ts/.mkv files under target_dir into clean .mp4 and return list of .mp4 paths."""
+    """Remux any .ts/.mkv/.webm files under target_dir into clean .mp4 and return list of .mp4 paths."""
     for root, _, files in os.walk(target_dir):
         for fname in sorted(files):
-            if fname.endswith((".ts", ".mkv")):
+            if fname.endswith((".ts", ".mkv", ".webm")):
                 src_path = os.path.join(root, fname)
                 if os.path.getsize(src_path) > 10240:
                     mp4_target = os.path.join(target_dir, os.path.splitext(fname)[0] + ".mp4")
                     print(f"Remuxing {fname} -> {os.path.basename(mp4_target)} ...")
-                    attempts = [
-                        ["ffmpeg", "-y", "-fflags", "+genpts", "-err_detect", "ignore_err", "-i", src_path, "-c", "copy", "-movflags", "+faststart", mp4_target],
-                        ["ffmpeg", "-y", "-fflags", "+genpts", "-err_detect", "ignore_err", "-i", src_path, "-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", mp4_target],
-                        ["ffmpeg", "-y", "-fflags", "+genpts", "-err_detect", "ignore_err", "-i", src_path, "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", mp4_target],
-                    ]
+                    if fname.endswith(".webm"):
+                        attempts = [
+                            ["ffmpeg", "-y", "-fflags", "+genpts", "-i", src_path, "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", mp4_target],
+                            ["ffmpeg", "-y", "-fflags", "+genpts", "-i", src_path, "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", mp4_target],
+                        ]
+                    else:
+                        attempts = [
+                            ["ffmpeg", "-y", "-fflags", "+genpts", "-err_detect", "ignore_err", "-i", src_path, "-c", "copy", "-movflags", "+faststart", mp4_target],
+                            ["ffmpeg", "-y", "-fflags", "+genpts", "-err_detect", "ignore_err", "-i", src_path, "-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", mp4_target],
+                            ["ffmpeg", "-y", "-fflags", "+genpts", "-err_detect", "ignore_err", "-i", src_path, "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", mp4_target],
+                        ]
                     for cmd_remux in attempts:
                         remux = subprocess.run(cmd_remux)
                         if remux.returncode == 0 and os.path.exists(mp4_target) and os.path.getsize(mp4_target) > 10240:
@@ -671,9 +679,145 @@ def trigger_next_chain_job(raw_url: str, raw_key: str, title: str, remaining_min
         print(f"Auto-chain error: {e}")
 
 
-def record_single_segment(stream_url: str, drm_keys: list[str], referer: str, cookie: str, part_dir: str, save_name: str, duration_sec: int) -> tuple[int, list[str]]:
+def record_via_browser_capture(target_url: str, out_webm: str, duration_sec: int) -> int:
+    """Record WASM/DRM-scrambled players (ehgembxe, rigiy, trendy*) directly from Chromium <video>.captureStream()."""
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return 127
+
+    print(f"Starting Browser MediaRecorder capture ({duration_sec}s) for: {target_url}")
+    use_headless = not bool(os.environ.get("DISPLAY"))
+    bytes_written = 0
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(
+                headless=use_headless,
+                args=[
+                    "--no-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--disable-blink-features=AutomationControlled",
+                    "--autoplay-policy=no-user-gesture-required",
+                ],
+            )
+            context = browser.new_context(
+                user_agent=UA,
+                viewport={"width": 1920, "height": 1080},
+                ignore_https_errors=True,
+            )
+            context.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
+            page = context.new_page()
+            page.route("**/disable-devtool*", lambda route: route.abort())
+
+            with open(out_webm, "wb") as fh:
+                def on_chunk(b64_data: str):
+                    nonlocal bytes_written
+                    try:
+                        raw = base64.b64decode(b64_data)
+                        fh.write(raw)
+                        fh.flush()
+                        bytes_written += len(raw)
+                    except Exception:
+                        pass
+
+                page.expose_function("pyWriteChunk", on_chunk)
+                try:
+                    page.goto(target_url, wait_until="domcontentloaded", timeout=25000)
+                except Exception:
+                    pass
+
+                # Find the frame (main or nested iframe) that has a playing <video>
+                target_frame = None
+                for _ in range(45):
+                    for fr in page.frames:
+                        try:
+                            ready = fr.evaluate("""() => {
+                                const v = document.querySelector('video');
+                                if (!v) return false;
+                                v.muted = false;
+                                v.play().catch(() => {});
+                                return v.readyState >= 2 && v.videoWidth > 0;
+                            }""")
+                            if ready:
+                                target_frame = fr
+                                break
+                        except Exception:
+                            pass
+                    if target_frame:
+                        break
+                    page.wait_for_timeout(500)
+
+                if not target_frame:
+                    print("Browser capture: no active <video> element found.")
+                    browser.close()
+                    return 1
+
+                # Attach MediaRecorder to video.captureStream()
+                started = target_frame.evaluate("""() => {
+                    const v = document.querySelector('video');
+                    if (!v) return false;
+                    v.muted = false;
+                    v.volume = 1.0;
+                    const stream = v.captureStream ? v.captureStream() : (v.mozCaptureStream ? v.mozCaptureStream() : null);
+                    if (!stream) return false;
+                    const mime = ['video/webm;codecs=h264,opus', 'video/webm;codecs=vp8,opus', 'video/webm'].find(m => MediaRecorder.isTypeSupported(m)) || '';
+                    const rec = mime ? new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 4500000 }) : new MediaRecorder(stream);
+                    window.__pyRec = rec;
+                    rec.ondataavailable = async (ev) => {
+                        if (ev.data && ev.data.size > 0) {
+                            const buf = await ev.data.arrayBuffer();
+                            const bytes = new Uint8Array(buf);
+                            let bin = '';
+                            for (let i = 0; i < bytes.length; i += 8192) {
+                                bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+                            }
+                            window.pyWriteChunk(btoa(bin));
+                        }
+                    };
+                    rec.start(2000);
+                    return true;
+                }""")
+
+                if not started:
+                    print("Browser capture: MediaRecorder failed to start.")
+                    browser.close()
+                    return 1
+
+                # Wait for duration_sec while chunks stream to disk
+                elapsed = 0
+                while elapsed < duration_sec:
+                    step = min(5, duration_sec - elapsed)
+                    page.wait_for_timeout(step * 1000)
+                    elapsed += step
+
+                try:
+                    target_frame.evaluate("() => { if (window.__pyRec && window.__pyRec.state !== 'inactive') window.__pyRec.stop(); }")
+                    page.wait_for_timeout(2500)
+                except Exception:
+                    pass
+
+            browser.close()
+    except Exception as e:
+        print(f"Browser capture error: {e}")
+        return 1
+
+    print(f"Browser capture finished: {bytes_written} bytes")
+    return 0 if bytes_written > 10240 else 1
+
+
+def record_single_segment(stream_url: str, drm_keys: list[str], referer: str, cookie: str, part_dir: str, save_name: str, duration_sec: int, raw_url: str = "") -> tuple[int, list[str]]:
     os.makedirs(part_dir, exist_ok=True)
     out_mp4 = os.path.join(part_dir, f"{save_name}.mp4")
+
+    # WASM-scrambled players (prodigyliquise/ehgembxe/rigiy/trendy*/wixmp segments) must be captured via browser
+    is_wasm_scrambled = any(d in (stream_url + " " + referer + " " + raw_url).lower() for d in ("ehgembxe", "prodigyliquise", "rigiy", "trengdft", "gistero", "trendy", "wixmp"))
+    if is_wasm_scrambled and raw_url.startswith("http"):
+        out_webm = os.path.join(part_dir, f"{save_name}.webm")
+        rc = record_via_browser_capture(raw_url, out_webm, duration_sec)
+        mp4s = remux_dir_to_mp4(part_dir)
+        if mp4s:
+            return rc, mp4s
 
     is_mpd = bool(re.search(r"\.mpd(\?|$|#)", stream_url, re.I)) or len(drm_keys) > 0
     needs_re = False
@@ -698,11 +842,11 @@ def record_single_segment(stream_url: str, drm_keys: list[str], referer: str, co
 
 def run_chunk_worker(stream_url: str, drm_keys: list[str], referer: str, cookie: str, raw_url: str, raw_key: str, out_dir: str, part_dir: str, save_name: str, seg_sec: int, part_idx: int, state: dict, upload_threads: list):
     """Record a single chunk, remux to MP4, and upload live to Google Drive."""
-    rc, mp4s = record_single_segment(stream_url, drm_keys, referer, cookie, part_dir, save_name, seg_sec)
+    rc, mp4s = record_single_segment(stream_url, drm_keys, referer, cookie, part_dir, save_name, seg_sec, raw_url)
     if not mp4s:
         print(f"Part {part_idx} produced no file (exit {rc}), refreshing stream URL and retrying once...")
         u2, k2, r2, c2 = unwrap_stream_and_keys(raw_url, raw_key)
-        rc, mp4s = record_single_segment(u2, k2, r2, c2, part_dir, save_name, seg_sec)
+        rc, mp4s = record_single_segment(u2, k2, r2, c2, part_dir, save_name, seg_sec, raw_url)
     if mp4s:
         state["any_recorded"] = True
         for p in mp4s:
@@ -750,14 +894,16 @@ def main():
     run_num = os.environ.get("RUN_NUMBER", "").strip()
     safe_title = sanitize_filename(title)
 
-    stream_url, drm_keys, referer, cookie = unwrap_stream_and_keys(raw_url, raw_key)
+    # Skip slow Playwright sniff if URL is a WASM-scrambled player (captured directly via Browser MediaRecorder)
+    is_wasm_player = any(d in raw_url.lower() for d in ("ehgembxe", "prodigyliquise", "rigiy", "trengdft", "gistero", "trendy"))
 
     # Single-file mode (chunk_minutes == 0)
     if chunk_min == 0:
+        stream_url, drm_keys, referer, cookie = (raw_url, extract_drm_keys(raw_key), "", "") if is_wasm_player else unwrap_stream_and_keys(raw_url, raw_key)
         ts = datetime.datetime.now(ist_tz).strftime("%d%b_%I-%M%p")
         save_name = f"{run_num}_{safe_title}_{ts}" if (run_num and safe_title != "Live_Match") else (f"{run_num}_{ts}" if run_num else f"{safe_title}_{ts}")
         print(f"Title: {safe_title} | Single Mode | Max Duration: {job_budget_min} min | DRM Keys: {len(drm_keys)}")
-        rc, mp4s = record_single_segment(stream_url, drm_keys, referer, cookie, out_dir, save_name, job_budget_min * 60)
+        rc, mp4s = record_single_segment(stream_url, drm_keys, referer, cookie, out_dir, save_name, job_budget_min * 60, raw_url)
         if not mp4s:
             print(f"ERROR: Recording failed (exit {rc}) and no MP4 output was created.")
             sys.exit(1)
@@ -767,6 +913,7 @@ def main():
         return
 
     # Chunked mode with ~12s overlap between consecutive parts so ZERO seconds are missed
+    stream_url, drm_keys, referer, cookie = (raw_url, extract_drm_keys(raw_key), "", "") if is_wasm_player else unwrap_stream_and_keys(raw_url, raw_key)
     overlap_sec = 12 if chunk_min >= 2 else 0
     print(f"Title: {safe_title} | Chunk Mode: {chunk_min} min parts ({overlap_sec}s overlap) | Job Budget: {job_budget_min} min | Total Requested: {total_dur_min} min")
     minutes_left = job_budget_min
