@@ -75,15 +75,61 @@ def unpack_html(html: str) -> str:
 
 
 def resolve_json_channel_apis(url: str) -> tuple[str, list[str], str]:
-    """Resolve ci365, sonucdn-v5, ohhocric, allrounder ?id= links via their JSON APIs."""
+    """Resolve cxwillow, cxfancode, ci365, sonucdn-v5, ohhocric, allrounder links via their JSON APIs."""
     try:
         parsed = urllib.parse.urlparse(url)
         qs = urllib.parse.parse_qs(parsed.query)
-        cid = (qs.get("id") or qs.get("ch") or qs.get("channel") or [""])[0].strip()
+        cid = (qs.get("id") or qs.get("match") or qs.get("matchId") or qs.get("ch") or qs.get("channel") or [""])[0].strip()
         if not cid and parsed.query and "=" not in parsed.query:
             cid = parsed.query.strip()
         if not cid:
             return "", [], ""
+
+        # 0. Check cxwillow.pages.dev/primary (?match=B0HW8WDJ7W)
+        if "cxwillow" in url.lower() or "willow" in url.lower():
+            try:
+                r = requests.get("https://cxwillow.pages.dev/primary", headers={"User-Agent": UA}, timeout=10)
+                if r.ok:
+                    data = r.json()
+                    for it in (data.get("Matches") or []):
+                        if str(it.get("match_id") or "").strip().lower() == cid.lower():
+                            alpha = it.get("stream_url_alpha") or {}
+                            bravo = it.get("stream_url_bravo") or {}
+                            s_url = ""
+                            for srv_dict in (alpha, bravo):
+                                if isinstance(srv_dict, dict):
+                                    for v in srv_dict.values():
+                                        if isinstance(v, str) and v.startswith("http"):
+                                            s_url = v.strip()
+                                            break
+                                if s_url:
+                                    break
+                            keys = extract_drm_keys(str(it.get("drm_key") or ""))
+                            if s_url:
+                                print(f"Resolved via cxwillow/primary ({cid}): {len(keys)} DRM keys")
+                                return s_url, keys, ""
+            except Exception as e:
+                print(f"cxwillow lookup warning: {e}")
+
+        # 0b. Check cxfancode.vercel.app/api/feed-streams (?match=4250960)
+        if "cxfancode" in url.lower() or "fancode" in url.lower():
+            try:
+                r = requests.get("https://cxfancode.vercel.app/api/feed-streams", headers={"User-Agent": UA}, timeout=10)
+                if r.ok:
+                    data = r.json()
+                    for m in (data.get("matches") or []):
+                        if str(m.get("match_id") or m.get("id") or "").strip() == cid:
+                            s_url = (m.get("masterUrl") or m.get("adfree_url") or m.get("dai_url") or "").strip()
+                            if not s_url and isinstance(m.get("qualities"), dict):
+                                for qk in ("1080p", "720p", "480p"):
+                                    if m["qualities"].get(qk):
+                                        s_url = m["qualities"][qk].strip()
+                                        break
+                            if s_url:
+                                print(f"Resolved via cxfancode/feed-streams ({cid})")
+                                return s_url, [], ""
+            except Exception as e:
+                print(f"cxfancode lookup warning: {e}")
 
         # 1. Check sonujson-v7/Data/sports.json & sportlink-tv11.pages.dev/sports.json
         if any(d in url.lower() for d in ("ci365", "sonucdn", "sonujson", "sportlink", "star", "jio")):
@@ -359,16 +405,16 @@ def unwrap_stream_and_keys(raw_url: str, raw_key: str) -> tuple[str, list[str], 
             if pw_cookie:
                 cookie = pw_cookie
 
-    # Auto-proxy FanCode URLs through cxfancode.vercel.app if direct access is blocked (403/401/451)
+    # Auto-proxy FanCode URLs through cxfancode.vercel.app/api/hls-proxy if direct access is blocked (403/401/451)
     if "fancode.com" in url.lower() and "cxfancode.vercel.app" not in url.lower():
         try:
             chk = requests.get(url, headers={"User-Agent": UA}, timeout=8)
             if not chk.ok:
-                print(f"Direct FanCode returned HTTP {chk.status_code}, routing via cxfancode proxy...")
-                url = f"https://cxfancode.vercel.app/proxy?url={urllib.parse.quote(url, safe='')}"
+                print(f"Direct FanCode returned HTTP {chk.status_code}, routing via cxfancode hls-proxy...")
+                url = f"https://cxfancode.vercel.app/api/hls-proxy?url={urllib.parse.quote(url, safe='')}"
                 referer = "https://cxfancode.vercel.app/"
         except Exception:
-            url = f"https://cxfancode.vercel.app/proxy?url={urllib.parse.quote(url, safe='')}"
+            url = f"https://cxfancode.vercel.app/api/hls-proxy?url={urllib.parse.quote(url, safe='')}"
             referer = "https://cxfancode.vercel.app/"
 
     dedup_keys = list(dict.fromkeys(keys))
