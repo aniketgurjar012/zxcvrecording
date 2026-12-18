@@ -456,7 +456,11 @@ def start_local_hls_proxy_rewriter(proxy_prefix: str = "https://cxfancode.vercel
                             return f'URI="{proxy_prefix}{urllib.parse.quote(u, safe="")}"'
                         out_lines.append(re.sub(r'URI="([^"]+)"', repl_uri, line))
                     else:
-                        abs_u = urllib.parse.urljoin(target, s)
+                        if "hls-proxy?url=" in s:
+                            inner_qs = urllib.parse.parse_qs(urllib.parse.urlparse(s).query)
+                            abs_u = (inner_qs.get("url") or [s])[0]
+                        else:
+                            abs_u = urllib.parse.urljoin(target, s)
                         if ".m3u8" in abs_u.lower():
                             out_lines.append(f"http://127.0.0.1:{port}/hls?url={urllib.parse.quote(abs_u, safe='')}")
                         else:
