@@ -628,6 +628,25 @@ def record_single_segment(stream_url: str, drm_keys: list[str], referer: str, co
     return rc, mp4s
 
 
+def run_chunk_worker(stream_url: str, drm_keys: list[str], referer: str, cookie: str, raw_url: str, raw_key: str, out_dir: str, part_dir: str, save_name: str, seg_sec: int, part_idx: int, state: dict, upload_threads: list):
+    """Record a single chunk, remux to MP4, and upload live to Google Drive."""
+    rc, mp4s = record_single_segment(stream_url, drm_keys, referer, cookie, part_dir, save_name, seg_sec)
+    if not mp4s:
+        print(f"Part {part_idx} produced no file (exit {rc}), refreshing stream URL and retrying once...")
+        u2, k2, r2, c2 = unwrap_stream_and_keys(raw_url, raw_key)
+        rc, mp4s = record_single_segment(u2, k2, r2, c2, part_dir, save_name, seg_sec)
+    if mp4s:
+        state["any_recorded"] = True
+        for p in mp4s:
+            final_p = os.path.join(out_dir, os.path.basename(p))
+            if p != final_p:
+                shutil.move(p, final_p)
+            t = threading.Thread(target=upload_to_gdrive_now, args=(final_p,), daemon=False)
+            t.start()
+            upload_threads.append(t)
+    shutil.rmtree(part_dir, ignore_errors=True)
+
+
 def main():
     raw_url = os.environ.get("STREAM_URL", "").strip()
     raw_key = os.environ.get("DRM_KEY", "").strip()
@@ -679,15 +698,18 @@ def main():
             trigger_next_chain_job(raw_url, raw_key, title, remaining_after_job, chunk_min, part_idx + 1)
         return
 
-    # Chunked mode (e.g. 5 / 30 / 60 min separate MP4s uploaded live to Google Drive)
-    print(f"Title: {safe_title} | Chunk Mode: {chunk_min} min parts | Job Budget: {job_budget_min} min | Total Requested: {total_dur_min} min")
+    # Chunked mode with ~12s overlap between consecutive parts so ZERO seconds are missed
+    overlap_sec = 12 if chunk_min >= 2 else 0
+    print(f"Title: {safe_title} | Chunk Mode: {chunk_min} min parts ({overlap_sec}s overlap) | Job Budget: {job_budget_min} min | Total Requested: {total_dur_min} min")
     minutes_left = job_budget_min
     upload_threads = []
-    any_recorded = False
+    rec_threads = []
+    state = {"any_recorded": False}
     last_resolve_time = datetime.datetime.utcnow()
 
     while minutes_left > 0:
         seg_min = min(chunk_min, minutes_left)
+        seg_sec = seg_min * 60
         ts = datetime.datetime.now(ist_tz).strftime("%d%b_%I-%M%p")
         part_prefix = f"{run_num}_P{part_idx}" if run_num else f"P{part_idx}"
         save_name = f"{part_prefix}_{safe_title}_{ts}" if safe_title != "Live_Match" else f"{part_prefix}_{ts}"
@@ -699,38 +721,36 @@ def main():
             stream_url, drm_keys, referer, cookie = unwrap_stream_and_keys(raw_url, raw_key)
             last_resolve_time = datetime.datetime.utcnow()
 
-        print(f"--- Recording Part {part_idx} ({seg_min} min) -> {save_name}.mp4 ---")
-        rc, mp4s = record_single_segment(stream_url, drm_keys, referer, cookie, part_dir, save_name, seg_min * 60)
+        print(f"--- Starting Part {part_idx} ({seg_min} min, {overlap_sec}s overlap) -> {save_name}.mp4 ---")
+        rt = threading.Thread(
+            target=run_chunk_worker,
+            args=(stream_url, drm_keys, referer, cookie, raw_url, raw_key, out_dir, part_dir, save_name, seg_sec, part_idx, state, upload_threads),
+            daemon=False,
+        )
+        rt.start()
+        rec_threads.append(rt)
 
-        # If chunk produced nothing, try refreshing the URL once (in case token expired)
-        if not mp4s:
-            print(f"Part {part_idx} produced no file (exit {rc}), refreshing stream URL and retrying once...")
-            stream_url, drm_keys, referer, cookie = unwrap_stream_and_keys(raw_url, raw_key)
-            last_resolve_time = datetime.datetime.utcnow()
-            rc, mp4s = record_single_segment(stream_url, drm_keys, referer, cookie, part_dir, save_name, seg_min * 60)
+        has_more = (minutes_left - seg_min) > 0
+        if has_more and overlap_sec > 0 and seg_sec > overlap_sec + 10:
+            # Wait until 12s before current part ends, then launch next part in parallel for seamless overlap
+            rt.join(timeout=seg_sec - overlap_sec)
+        else:
+            rt.join()
 
-        if mp4s:
-            any_recorded = True
-            for p in mp4s:
-                final_p = os.path.join(out_dir, os.path.basename(p))
-                if p != final_p:
-                    shutil.move(p, final_p)
-                t = threading.Thread(target=upload_to_gdrive_now, args=(final_p,), daemon=False)
-                t.start()
-                upload_threads.append(t)
-
-        shutil.rmtree(part_dir, ignore_errors=True)
         minutes_left -= seg_min
         part_idx += 1
 
+    for rt in rec_threads:
+        rt.join()
+
     # Chain next 5-hour job before waiting on final chunk upload if 12h/24h requested
-    if remaining_after_job > 0 and any_recorded:
+    if remaining_after_job > 0 and state["any_recorded"]:
         trigger_next_chain_job(raw_url, raw_key, title, remaining_after_job, chunk_min, part_idx)
 
     for t in upload_threads:
         t.join(timeout=900)
 
-    if not any_recorded:
+    if not state["any_recorded"]:
         print("ERROR: All chunks failed and no MP4 output was created.")
         sys.exit(1)
 

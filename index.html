@@ -110,24 +110,27 @@
           <input type="text" id="title" value="Live_Match" placeholder="IND_vs_AUS" />
         </div>
         <div>
-          <label for="duration">Total Duration</label>
-          <select id="duration">
-            <option value="60">1 Hour (60 min)</option>
-            <option value="180">3 Hours (180 min)</option>
-            <option value="300" selected>5 Hours (300 min)</option>
-            <option value="720">12 Hours (720 min, auto-chain)</option>
-            <option value="1440">24 Hours (1440 min, auto-chain)</option>
-          </select>
+          <label for="duration">Total Duration (Minutes, editable)</label>
+          <input type="number" id="duration" value="300" min="1" max="1440" />
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;">
+            <button type="button" class="sec" style="width:auto;margin:0;padding:4px 8px;font-size:11px;" onclick="document.getElementById('duration').value='60'">1h</button>
+            <button type="button" class="sec" style="width:auto;margin:0;padding:4px 8px;font-size:11px;" onclick="document.getElementById('duration').value='120'">2h</button>
+            <button type="button" class="sec" style="width:auto;margin:0;padding:4px 8px;font-size:11px;" onclick="document.getElementById('duration').value='240'">4h</button>
+            <button type="button" class="sec" style="width:auto;margin:0;padding:4px 8px;font-size:11px;" onclick="document.getElementById('duration').value='300'">5h</button>
+            <button type="button" class="sec" style="width:auto;margin:0;padding:4px 8px;font-size:11px;" onclick="document.getElementById('duration').value='720'">12h</button>
+          </div>
         </div>
       </div>
 
-      <label for="chunkMinutes">Split into Separate MP4 Videos (Live Upload)</label>
-      <select id="chunkMinutes">
-        <option value="0">Single Video (No split)</option>
-        <option value="5">Every 5 Minutes</option>
-        <option value="30" selected>Every 30 Minutes</option>
-        <option value="60">Every 60 Minutes (1 Hour)</option>
-      </select>
+      <label for="chunkMinutes">Per-Video Part Length (Minutes, editable — 12s overlap, 0 = single video)</label>
+      <input type="number" id="chunkMinutes" value="30" min="0" max="300" />
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;">
+        <button type="button" class="sec" style="width:auto;margin:0;padding:4px 8px;font-size:11px;" onclick="document.getElementById('chunkMinutes').value='0'">Single (0)</button>
+        <button type="button" class="sec" style="width:auto;margin:0;padding:4px 8px;font-size:11px;" onclick="document.getElementById('chunkMinutes').value='5'">5m</button>
+        <button type="button" class="sec" style="width:auto;margin:0;padding:4px 8px;font-size:11px;" onclick="document.getElementById('chunkMinutes').value='10'">10m</button>
+        <button type="button" class="sec" style="width:auto;margin:0;padding:4px 8px;font-size:11px;" onclick="document.getElementById('chunkMinutes').value='30'">30m</button>
+        <button type="button" class="sec" style="width:auto;margin:0;padding:4px 8px;font-size:11px;" onclick="document.getElementById('chunkMinutes').value='60'">60m</button>
+      </div>
 
       <div class="row">
         <div>
