@@ -87,7 +87,18 @@ jobs:
             mv "$RE_BIN" "$HOME/bin/N_m3u8DL-RE"
           fi
           echo "$HOME/bin" >> "$GITHUB_PATH"
+          BENTO_URL="https://www.bok.net/Bento4/binaries/Bento4-SDK-1-6-0-641.x86_64-unknown-linux.zip"
+          curl -sL "$BENTO_URL" -o /tmp/bento4.zip || true
+          if [ -s /tmp/bento4.zip ]; then
+            unzip -q -o /tmp/bento4.zip -d /tmp/bento4 || true
+            MP4DEC=$(find /tmp/bento4 -type f -name "mp4decrypt" | head -n 1 || true)
+            if [ -n "$MP4DEC" ]; then
+              chmod +x "$MP4DEC"
+              mv "$MP4DEC" "$HOME/bin/mp4decrypt"
+            fi
+          fi
           "$HOME/bin/N_m3u8DL-RE" --version || true
+          command -v mp4decrypt || "$HOME/bin/mp4decrypt" 2>&1 | head -n 1 || true
           ffmpeg -version | head -n 1
           rclone version | head -n 1
 

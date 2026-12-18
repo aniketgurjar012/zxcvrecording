@@ -51,6 +51,12 @@ def extract_drm_keys(text: str) -> list[str]:
         kid_hex = b64url_to_hex(m.group(2) or m.group(3))
         add_pair(kid_hex, k_hex)
 
+    # Separate keyId / kid and key / drmKey variables
+    kid_m = re.search(r"(?:keyId|key_id|kid|drmKid)\s*[:=]\s*['\"]([a-f0-9-]{32,36})['\"]", text, re.I)
+    key_m = re.search(r"(?:^|[,;\s{])(?:key|drmKey|drm_key|clearKey)\s*[:=]\s*['\"]([a-f0-9]{32})['\"]", text, re.I)
+    if kid_m and key_m:
+        add_pair(kid_m.group(1), key_m.group(1))
+
     return pairs
 
 
@@ -353,6 +359,18 @@ def unwrap_stream_and_keys(raw_url: str, raw_key: str) -> tuple[str, list[str], 
             if pw_cookie:
                 cookie = pw_cookie
 
+    # Auto-proxy FanCode URLs through cxfancode.vercel.app if direct access is blocked (403/401/451)
+    if "fancode.com" in url.lower() and "cxfancode.vercel.app" not in url.lower():
+        try:
+            chk = requests.get(url, headers={"User-Agent": UA}, timeout=8)
+            if not chk.ok:
+                print(f"Direct FanCode returned HTTP {chk.status_code}, routing via cxfancode proxy...")
+                url = f"https://cxfancode.vercel.app/proxy?url={urllib.parse.quote(url, safe='')}"
+                referer = "https://cxfancode.vercel.app/"
+        except Exception:
+            url = f"https://cxfancode.vercel.app/proxy?url={urllib.parse.quote(url, safe='')}"
+            referer = "https://cxfancode.vercel.app/"
+
     dedup_keys = list(dict.fromkeys(keys))
     return url, dedup_keys, referer, cookie
 
@@ -402,7 +420,11 @@ def run_n_m3u8dl(url: str, keys: list[str], out_dir: str, save_name: str, durati
         "-H", f"User-Agent: {UA}",
     ]
     if keys:
-        base_cmd.extend(["--decryption-engine", "FFMPEG"])
+        # Prefer Bento4 mp4decrypt when installed (fixes black-screen CENC video); fallback to FFMPEG
+        if shutil.which("mp4decrypt"):
+            base_cmd.extend(["--decryption-engine", "MP4DECRYPT"])
+        else:
+            base_cmd.extend(["--decryption-engine", "FFMPEG"])
     if referer:
         p = urllib.parse.urlparse(referer)
         origin = f"{p.scheme}://{p.netloc}" if p.scheme and p.netloc else ""
