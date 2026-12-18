@@ -423,8 +423,8 @@ def run_n_m3u8dl(url: str, keys: list[str], out_dir: str, save_name: str, durati
     return rc
 
 
-def pick_best_hls_variant(url: str, referer: str = "", cookie: str = "") -> str:
-    """If HLS master playlist has multiple qualities, return the highest-bandwidth variant URL."""
+def pick_best_hls_variant(url: str, referer: str = "", cookie: str = "") -> tuple[str, bool]:
+    """Return (best_url, needs_n_m3u8dl) so highest quality is always recorded."""
     try:
         hdrs = {"User-Agent": UA}
         if referer:
@@ -436,10 +436,11 @@ def pick_best_hls_variant(url: str, referer: str = "", cookie: str = "") -> str:
             hdrs["Cookie"] = cookie
         r = requests.get(url, headers=hdrs, timeout=10)
         if not r.ok or "#EXT-X-STREAM-INF" not in r.text:
-            return url
-        # Do not strip master if it uses separate audio renditions
+            return url, False
+        # Separate audio renditions: let N_m3u8DL-RE --auto-select pick best 1080p video + audio
         if "#EXT-X-MEDIA:TYPE=AUDIO" in r.text:
-            return url
+            print("Multi-track HLS audio detected, using N_m3u8DL-RE --auto-select for best quality")
+            return url, True
         lines = [ln.strip() for ln in r.text.splitlines() if ln.strip()]
         best_bw = -1
         best_url = url
@@ -452,13 +453,13 @@ def pick_best_hls_variant(url: str, referer: str = "", cookie: str = "") -> str:
                     best_url = urllib.parse.urljoin(url, lines[i + 1])
         if best_url != url:
             print(f"Selected highest HLS quality (bandwidth={best_bw})")
-        return best_url
+        return best_url, False
     except Exception:
-        return url
+        return url, False
 
 
 def run_ffmpeg(url: str, out_path: str, duration_sec: int, referer: str = "", cookie: str = "") -> int:
-    url = pick_best_hls_variant(url, referer, cookie)
+    url, _ = pick_best_hls_variant(url, referer, cookie)
     hdr_lines = []
     if referer:
         p = urllib.parse.urlparse(referer)
@@ -522,7 +523,12 @@ def main():
     print(f"Title: {safe_title} | Max Duration: {dur_min} min ({format_hms(duration_sec)}) | DRM Keys: {len(drm_keys)}")
 
     is_mpd = bool(re.search(r"\.mpd(\?|$|#)", stream_url, re.I)) or len(drm_keys) > 0
-    if is_mpd:
+    needs_re = False
+    if not is_mpd:
+        best_url, needs_re = pick_best_hls_variant(stream_url, referer, cookie)
+        stream_url = best_url
+
+    if is_mpd or needs_re:
         rc = run_n_m3u8dl(stream_url, drm_keys, out_dir, save_name, duration_sec, referer, cookie)
         if rc != 0 and not drm_keys:
             print(f"N_m3u8DL-RE exited {rc}, falling back to ffmpeg...")
@@ -533,22 +539,31 @@ def main():
             print(f"ffmpeg exited {rc}, falling back to N_m3u8DL-RE...")
             rc = run_n_m3u8dl(stream_url, drm_keys, out_dir, save_name, duration_sec, referer, cookie)
 
-    # Remux any .ts / .mkv output into clean .mp4 before uploading to Google Drive
-    for fname in sorted(os.listdir(out_dir)):
-        if fname.endswith((".ts", ".mkv")):
-            src_path = os.path.join(out_dir, fname)
-            if os.path.getsize(src_path) > 10240:
-                mp4_target = os.path.splitext(src_path)[0] + ".mp4"
-                print(f"Remuxing {fname} -> {os.path.basename(mp4_target)} ...")
-                remux = subprocess.run([
-                    "ffmpeg", "-y", "-i", src_path,
-                    "-c", "copy", "-movflags", "+faststart",
-                    mp4_target
-                ])
-                if remux.returncode == 0 and os.path.exists(mp4_target) and os.path.getsize(mp4_target) > 10240:
-                    os.remove(src_path)
+    # Remux ANY .ts / .mkv output (including subdirectories) into clean .mp4
+    for root, _, files in os.walk(out_dir):
+        for fname in sorted(files):
+            if fname.endswith((".ts", ".mkv")):
+                src_path = os.path.join(root, fname)
+                if os.path.getsize(src_path) > 10240:
+                    mp4_target = os.path.join(out_dir, os.path.splitext(fname)[0] + ".mp4")
+                    print(f"Remuxing {fname} -> {os.path.basename(mp4_target)} ...")
+                    attempts = [
+                        ["ffmpeg", "-y", "-fflags", "+genpts", "-err_detect", "ignore_err", "-i", src_path, "-c", "copy", "-movflags", "+faststart", mp4_target],
+                        ["ffmpeg", "-y", "-fflags", "+genpts", "-err_detect", "ignore_err", "-i", src_path, "-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", mp4_target],
+                        ["ffmpeg", "-y", "-fflags", "+genpts", "-err_detect", "ignore_err", "-i", src_path, "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", mp4_target],
+                    ]
+                    for cmd_remux in attempts:
+                        remux = subprocess.run(cmd_remux)
+                        if remux.returncode == 0 and os.path.exists(mp4_target) and os.path.getsize(mp4_target) > 10240:
+                            os.remove(src_path)
+                            break
 
-    recorded = [f for f in os.listdir(out_dir) if f.endswith((".mp4", ".ts", ".mkv")) and os.path.getsize(os.path.join(out_dir, f)) > 10240]
+    recorded = []
+    for root, _, files in os.walk(out_dir):
+        for f in files:
+            p = os.path.join(root, f)
+            if f.endswith((".mp4", ".ts", ".mkv")) and os.path.getsize(p) > 10240:
+                recorded.append(f)
     if not recorded:
         print(f"ERROR: Recording failed (exit {rc}) and no output file was created.")
         sys.exit(1)

@@ -108,7 +108,10 @@ jobs:
           fi
 
           FOLDER_NAME="${GDRIVE_FOLDER:-CricfreexRecordings}"
-          FILES=$(find recordings -type f \( -name "*.mp4" -o -name "*.ts" -o -name "*.mkv" \) -size +10k || true)
+          FILES=$(find recordings -type f -name "*.mp4" -size +10k || true)
+          if [ -z "$FILES" ]; then
+            FILES=$(find recordings -type f \( -name "*.ts" -o -name "*.mkv" \) -size +10k || true)
+          fi
           if [ -z "$FILES" ]; then
             echo "::warning::No recorded video file found to upload."
             exit 1
