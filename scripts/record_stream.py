@@ -329,11 +329,40 @@ def resolve_via_playwright(target_url: str) -> tuple[str, list[str], str, str]:
     return best_url, list(dict.fromkeys(found_keys)), found_referer, found_cookie
 
 
+_CUSTOM_UA = None
+
+
+def get_effective_ua() -> str:
+    return _CUSTOM_UA or UA
+
+
 def unwrap_stream_and_keys(raw_url: str, raw_key: str) -> tuple[str, list[str], str, str]:
+    global _CUSTOM_UA
     url = raw_url.strip()
     referer = ""
     cookie = ""
     keys = extract_drm_keys(raw_key)
+
+    # Unwrap NS Player / IPTV pipe format: URL|Cookie=...&User-Agent=...&Referer=...&Origin=...&drmLicense=kid:key,...
+    if "|" in url:
+        base_u, pipe_part = url.split("|", 1)
+        url = base_u.strip()
+        for pair in pipe_part.split("&"):
+            if "=" not in pair:
+                continue
+            pk, pv = pair.split("=", 1)
+            pk_low = pk.strip().lower()
+            pv_val = urllib.parse.unquote(pv.strip())
+            if pk_low == "cookie" and pv_val:
+                cookie = pv_val
+            elif pk_low == "referer" and pv_val:
+                referer = pv_val
+            elif pk_low == "origin" and pv_val and not referer:
+                referer = pv_val
+            elif pk_low == "user-agent" and pv_val:
+                _CUSTOM_UA = pv_val
+            elif pk_low in ("drmlicense", "drm", "key", "keys", "clearkey") and pv_val:
+                keys.extend(extract_drm_keys(pv_val))
 
     # Unwrap #clearkey= or ?stream= / ?url= / ?key=
     if "#clearkey=" in url.lower():
@@ -534,7 +563,7 @@ def run_n_m3u8dl(url: str, keys: list[str], out_dir: str, save_name: str, durati
         "--live-record-limit", format_hms(duration_sec),
         "-M", "format=mp4",
         "--no-log",
-        "-H", f"User-Agent: {UA}",
+        "-H", f"User-Agent: {get_effective_ua()}",
     ]
     if keys:
         # Prefer Bento4 mp4decrypt when installed (fixes black-screen CENC video); fallback to FFMPEG
@@ -612,7 +641,7 @@ def run_ffmpeg(url: str, out_path: str, duration_sec: int, referer: str = "", co
         hdr_lines.append(f"Cookie: {cookie}")
     cmd = [
         "ffmpeg", "-y",
-        "-user_agent", UA,
+        "-user_agent", get_effective_ua(),
     ]
     if hdr_lines:
         cmd.extend(["-headers", "\r\n".join(hdr_lines) + "\r\n"])
@@ -1082,7 +1111,7 @@ def main():
         "last_resolved": time.time(),
         "lock": threading.Lock(),
     }
-    overlap_sec = 12 if chunk_min >= 2 else 0
+    overlap_sec = 15 if chunk_min >= 2 else 0
     print(f"Title: {safe_title} | Chunk Mode: {chunk_min} min parts ({overlap_sec}s overlap) | Job Budget: {job_budget_min} min | Total Requested: {total_dur_min} min")
     minutes_left = job_budget_min
     upload_threads = []
