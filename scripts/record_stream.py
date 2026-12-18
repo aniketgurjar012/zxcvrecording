@@ -527,8 +527,8 @@ def run_n_m3u8dl(url: str, keys: list[str], out_dir: str, save_name: str, durati
         "--save-dir", out_dir,
         "--save-name", save_name,
         "--auto-select",
-        "-sv", "best",
-        "-sa", "best",
+        "-sv", "for=best",
+        "-sa", "for=best",
         "--live-real-time-merge",
         "--live-record-limit", format_hms(duration_sec),
         "-M", "format=mp4",
@@ -821,7 +821,18 @@ def record_via_browser_capture(target_url: str, out_webm: str, duration_sec: int
                     browser.close()
                     return 1
 
-                # Attach MediaRecorder to video.captureStream()
+                # Wait up to 10s for player ABR to ramp up to HD (720p/1080p) before recording
+                for _ in range(20):
+                    try:
+                        vh = target_frame.evaluate("() => { const v = document.querySelector('video'); return v ? (v.videoHeight || 0) : 0; }")
+                        if vh >= 720:
+                            print(f"Browser capture: HD ready ({vh}p)")
+                            break
+                    except Exception:
+                        pass
+                    page.wait_for_timeout(500)
+
+                # Attach MediaRecorder to video.captureStream() at 8 Mbps
                 started = target_frame.evaluate("""() => {
                     const v = document.querySelector('video');
                     if (!v) return false;
@@ -829,8 +840,8 @@ def record_via_browser_capture(target_url: str, out_webm: str, duration_sec: int
                     v.volume = 1.0;
                     const stream = v.captureStream ? v.captureStream() : (v.mozCaptureStream ? v.mozCaptureStream() : null);
                     if (!stream) return false;
-                    const mime = ['video/webm;codecs=h264,opus', 'video/webm;codecs=vp8,opus', 'video/webm'].find(m => MediaRecorder.isTypeSupported(m)) || '';
-                    const rec = mime ? new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 4500000 }) : new MediaRecorder(stream);
+                    const mime = ['video/webm;codecs=h264,opus', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'].find(m => MediaRecorder.isTypeSupported(m)) || '';
+                    const rec = mime ? new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 8000000 }) : new MediaRecorder(stream);
                     window.__pyRec = rec;
                     rec.ondataavailable = async (ev) => {
                         if (ev.data && ev.data.size > 0) {
@@ -878,8 +889,8 @@ def record_single_segment(stream_url: str, drm_keys: list[str], referer: str, co
     os.makedirs(part_dir, exist_ok=True)
     out_mp4 = os.path.join(part_dir, f"{save_name}.mp4")
 
-    # WASM-scrambled players (prodigyliquise/ehgembxe/rigiy/trendy*/trend8*/wixmp segments) must be captured via browser
-    is_wasm_scrambled = any(d in (stream_url + " " + referer + " " + raw_url).lower() for d in ("ehgembxe", "prodigyliquise", "rigiy", "trengdft", "gistero", "trendy", "trend8", "wixmp"))
+    # WASM-scrambled players (prodigyliquise/ehgembxe/rigiy/trend*/wixmp segments) must be captured via browser
+    is_wasm_scrambled = any(d in (stream_url + " " + referer + " " + raw_url).lower() for d in ("ehgembxe", "prodigyliquise", "rigiy", "trengdft", "gistero", "trend", "wixmp"))
     if is_wasm_scrambled and raw_url.startswith("http"):
         out_webm = os.path.join(part_dir, f"{save_name}.webm")
         rc = record_via_browser_capture(raw_url, out_webm, duration_sec)
@@ -905,6 +916,11 @@ def record_single_segment(stream_url: str, drm_keys: list[str], referer: str, co
             rc = run_n_m3u8dl(target_url, drm_keys, part_dir, save_name, duration_sec, referer, cookie)
 
     mp4s = remux_dir_to_mp4(part_dir)
+    if not mp4s and raw_url.startswith("http") and not re.search(r"\.(mpd|m3u8|mp4)(\?|$|#)", raw_url, re.I):
+        print("Direct recorders failed on webpage URL, falling back to Browser MediaRecorder...")
+        out_webm = os.path.join(part_dir, f"{save_name}.webm")
+        rc = record_via_browser_capture(raw_url, out_webm, duration_sec)
+        mp4s = remux_dir_to_mp4(part_dir)
     return rc, mp4s
 
 
@@ -963,7 +979,7 @@ def main():
     safe_title = sanitize_filename(title)
 
     # Skip slow Playwright sniff if URL is a WASM-scrambled player (captured directly via Browser MediaRecorder)
-    is_wasm_player = any(d in raw_url.lower() for d in ("ehgembxe", "prodigyliquise", "rigiy", "trengdft", "gistero", "trendy", "trend8"))
+    is_wasm_player = any(d in raw_url.lower() for d in ("ehgembxe", "prodigyliquise", "rigiy", "trengdft", "gistero", "trend"))
 
     # Single-file mode (chunk_minutes == 0)
     if chunk_min == 0:
