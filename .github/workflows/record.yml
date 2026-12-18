@@ -99,9 +99,9 @@ jobs:
             fi
           fi
           "$HOME/bin/N_m3u8DL-RE" --version || true
-          command -v mp4decrypt || "$HOME/bin/mp4decrypt" 2>&1 | head -n 1 || true
-          ffmpeg -version | head -n 1
-          rclone version | head -n 1
+          "$HOME/bin/mp4decrypt" --help >/dev/null 2>&1 || true
+          ffmpeg -version >/dev/null 2>&1 && echo "ffmpeg ok"
+          rclone version >/dev/null 2>&1 && echo "rclone ok"
 
       - name: Record live stream (with live chunk upload & auto-chain)
         id: record

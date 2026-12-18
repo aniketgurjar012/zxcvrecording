@@ -1,10 +1,12 @@
 import base64
 import datetime
+import http.server
 import json
 import os
 import re
 import shutil
 import signal
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -405,20 +407,82 @@ def unwrap_stream_and_keys(raw_url: str, raw_key: str) -> tuple[str, list[str], 
             if pw_cookie:
                 cookie = pw_cookie
 
-    # Auto-proxy FanCode URLs through cxfancode.vercel.app/api/hls-proxy if direct access is blocked (403/401/451)
-    if "fancode.com" in url.lower() and "cxfancode.vercel.app" not in url.lower():
+    # Auto-proxy FanCode URLs through cxfancode.vercel.app/api/hls-proxy + local segment rewriter if direct access is blocked
+    if "fancode.com" in url.lower() and "cxfancode.vercel.app" not in url.lower() and "127.0.0.1" not in url:
         try:
             chk = requests.get(url, headers={"User-Agent": UA}, timeout=8)
             if not chk.ok:
-                print(f"Direct FanCode returned HTTP {chk.status_code}, routing via cxfancode hls-proxy...")
-                url = f"https://cxfancode.vercel.app/api/hls-proxy?url={urllib.parse.quote(url, safe='')}"
-                referer = "https://cxfancode.vercel.app/"
+                print(f"Direct FanCode returned HTTP {chk.status_code}, routing via cxfancode hls-proxy + segment rewriter...")
+                url = ensure_fancode_rewriter_url(url)
+                referer = ""
         except Exception:
-            url = f"https://cxfancode.vercel.app/api/hls-proxy?url={urllib.parse.quote(url, safe='')}"
-            referer = "https://cxfancode.vercel.app/"
+            url = ensure_fancode_rewriter_url(url)
+            referer = ""
 
     dedup_keys = list(dict.fromkeys(keys))
     return url, dedup_keys, referer, cookie
+
+
+_LOCAL_HLS_PROXY_PORT = None
+
+
+def start_local_hls_proxy_rewriter(proxy_prefix: str = "https://cxfancode.vercel.app/api/hls-proxy?url=") -> int:
+    """Start a lightweight localhost HTTP server that rewrites FanCode .m3u8 segment URLs through hls-proxy."""
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_GET(self):
+            try:
+                parsed = urllib.parse.urlparse(self.path)
+                qs = urllib.parse.parse_qs(parsed.query)
+                target = (qs.get("url") or [""])[0]
+                if not target:
+                    self.send_error(400)
+                    return
+                r = requests.get(proxy_prefix + urllib.parse.quote(target, safe=""), headers={"User-Agent": UA}, timeout=15)
+                if not r.ok:
+                    self.send_error(r.status_code)
+                    return
+                port = self.server.server_address[1]
+                out_lines = []
+                for line in r.text.splitlines():
+                    s = line.strip()
+                    if not s:
+                        out_lines.append(line)
+                    elif s.startswith("#"):
+                        def repl_uri(m):
+                            u = urllib.parse.urljoin(target, m.group(1))
+                            return f'URI="{proxy_prefix}{urllib.parse.quote(u, safe="")}"'
+                        out_lines.append(re.sub(r'URI="([^"]+)"', repl_uri, line))
+                    else:
+                        abs_u = urllib.parse.urljoin(target, s)
+                        if ".m3u8" in abs_u.lower():
+                            out_lines.append(f"http://127.0.0.1:{port}/hls?url={urllib.parse.quote(abs_u, safe='')}")
+                        else:
+                            out_lines.append(f"{proxy_prefix}{urllib.parse.quote(abs_u, safe='')}")
+                body = "\n".join(out_lines).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except Exception:
+                self.send_error(502)
+
+    srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
+    srv.daemon_threads = True
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    return port
+
+
+def ensure_fancode_rewriter_url(raw_fancode_url: str) -> str:
+    global _LOCAL_HLS_PROXY_PORT
+    if _LOCAL_HLS_PROXY_PORT is None:
+        _LOCAL_HLS_PROXY_PORT = start_local_hls_proxy_rewriter()
+    return f"http://127.0.0.1:{_LOCAL_HLS_PROXY_PORT}/hls?url={urllib.parse.quote(raw_fancode_url, safe='')}"
 
 
 def sanitize_filename(name: str) -> str:
