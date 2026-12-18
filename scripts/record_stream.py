@@ -146,12 +146,17 @@ def resolve_via_playwright(target_url: str) -> tuple[str, list[str], str, str]:
     found_cookie = ""
 
     try:
+        use_headless = not bool(os.environ.get("DISPLAY"))
         with sync_playwright() as p:
             browser = p.chromium.launch(
-                headless=True,
+                headless=use_headless,
                 args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-blink-features=AutomationControlled"]
             )
-            context = browser.new_context(user_agent=UA, ignore_https_errors=True)
+            context = browser.new_context(
+                user_agent=UA,
+                viewport={"width": 1280, "height": 720},
+                ignore_https_errors=True
+            )
             context.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
             page = context.new_page()
             page.route("**/disable-devtool*", lambda route: route.abort())
@@ -207,25 +212,33 @@ def resolve_via_playwright(target_url: str) -> tuple[str, list[str], str, str]:
             page.on("response", on_response)
 
             try:
-                page.goto(target_url, wait_until="domcontentloaded", timeout=20000)
+                page.goto(target_url, wait_until="domcontentloaded", timeout=25000)
             except Exception:
                 pass
 
-            # Click play button if player waits for user gesture
-            for sel in ("#centerPlay", "#playBtn", ".play-button", "button[aria-label*='Play' i]", "video", "#player"):
-                try:
-                    el = page.query_selector(sel)
-                    if el:
-                        el.click(timeout=1000)
-                        break
-                except Exception:
-                    pass
-
-            # Wait up to 20 seconds for JS/WASM player to request manifest
-            for _ in range(40):
+            # Wait up to 10 seconds first for auto-redirect + auto-play WASM/JS players
+            for _ in range(20):
                 if found_media:
                     break
                 page.wait_for_timeout(500)
+
+            # Click play button only if manifest still not requested
+            if not found_media:
+                for sel in ("#centerPlay", "#playBtn", ".play-button", "button[aria-label*='Play' i]", "video"):
+                    try:
+                        el = page.query_selector(sel)
+                        if el:
+                            el.click(timeout=1000)
+                            break
+                    except Exception:
+                        pass
+                for _ in range(24):
+                    if found_media:
+                        break
+                    page.wait_for_timeout(500)
+
+            if not found_media:
+                print(f"Playwright did not capture manifest. Final URL: {page.url}")
 
             # Grab DOM video/source/iframe if still empty
             if not found_media:

@@ -61,7 +61,7 @@ jobs:
         shell: bash
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg rclone curl unzip python3-requests python3-pip
+          sudo apt-get install -y -qq ffmpeg rclone curl unzip python3-requests python3-pip xvfb
           pip3 install --break-system-packages -q playwright || pip3 install -q playwright
           python3 -m playwright install chromium --with-deps || python3 -m playwright install chromium
           mkdir -p "$HOME/bin"
@@ -92,7 +92,7 @@ jobs:
           RUN_NUMBER: ${{ github.run_number }}
         run: |
           mkdir -p recordings
-          python3 scripts/record_stream.py
+          xvfb-run -a python3 -u scripts/record_stream.py
 
       - name: Upload recording to Google Drive
         if: always()
