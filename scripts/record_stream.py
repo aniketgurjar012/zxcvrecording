@@ -531,19 +531,54 @@ def format_hms(total_seconds: int) -> str:
     return f"{h:02d}:{m:02d}:{s:02d}"
 
 
-def run_with_wall_timeout(cmd: list[str], wall_limit_sec: int) -> int:
-    """Run subprocess with a hard wall-clock limit; sends SIGINT first so MP4/TS finalizes cleanly."""
-    proc = subprocess.Popen(cmd)
+def _dir_bytes(path: str) -> int:
+    total = 0
     try:
-        return proc.wait(timeout=wall_limit_sec)
-    except subprocess.TimeoutExpired:
-        print(f"Wall-clock limit ({wall_limit_sec}s) reached, stopping recorder gracefully...")
-        try:
-            proc.send_signal(signal.SIGINT)
-            return proc.wait(timeout=20)
-        except Exception:
-            proc.kill()
-            return proc.wait()
+        for root, _, files in os.walk(path):
+            for f in files:
+                try:
+                    total += os.path.getsize(os.path.join(root, f))
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return total
+
+
+def run_with_wall_timeout(cmd: list[str], wall_limit_sec: int, watch_dir: str = "", stall_limit_sec: int = 50) -> int:
+    """Run subprocess with hard wall-clock limit AND stall watchdog (kills if 0 new bytes for stall_limit_sec)."""
+    proc = subprocess.Popen(cmd)
+    start_ts = time.time()
+    last_bytes = _dir_bytes(watch_dir) if watch_dir else 0
+    last_progress_ts = start_ts
+
+    while True:
+        rc = proc.poll()
+        if rc is not None:
+            return rc
+
+        now = time.time()
+        if (now - start_ts) >= wall_limit_sec:
+            print(f"Wall-clock limit ({wall_limit_sec}s) reached, stopping recorder gracefully...")
+            break
+
+        if watch_dir:
+            cur_bytes = _dir_bytes(watch_dir)
+            if cur_bytes > last_bytes:
+                last_bytes = cur_bytes
+                last_progress_ts = now
+            elif (now - last_progress_ts) >= stall_limit_sec and (now - start_ts) >= stall_limit_sec:
+                print(f"Stream stalled (no new data for {stall_limit_sec}s), restarting recorder...")
+                break
+
+        time.sleep(5)
+
+    try:
+        proc.send_signal(signal.SIGINT)
+        return proc.wait(timeout=15)
+    except Exception:
+        proc.kill()
+        return proc.wait()
 
 
 def run_n_m3u8dl(url: str, keys: list[str], out_dir: str, save_name: str, duration_sec: int, referer: str = "", cookie: str = "") -> int:
@@ -582,14 +617,16 @@ def run_n_m3u8dl(url: str, keys: list[str], out_dir: str, save_name: str, durati
     for k in keys:
         base_cmd.extend(["--key", k])
 
-    wall_limit = duration_sec + 90
+    wall_limit = duration_sec + 45
+    t_start = time.time()
     print("Starting N_m3u8DL-RE recording (live-pipe-mux)...")
-    rc = run_with_wall_timeout(base_cmd + ["--live-pipe-mux"], wall_limit)
+    rc = run_with_wall_timeout(base_cmd + ["--live-pipe-mux"], wall_limit, watch_dir=out_dir)
     if rc != 0:
         has_file = any(f.endswith((".mp4", ".ts", ".mkv")) and os.path.getsize(os.path.join(out_dir, f)) > 10240 for f in os.listdir(out_dir))
-        if not has_file:
-            print(f"N_m3u8DL-RE pipe-mux exited {rc}, retrying standard live merge...")
-            rc = run_with_wall_timeout(base_cmd, wall_limit)
+        rem_budget = int(wall_limit - (time.time() - t_start))
+        if not has_file and rem_budget >= 20:
+            print(f"N_m3u8DL-RE pipe-mux exited {rc}, retrying standard live merge ({rem_budget}s left)...")
+            rc = run_with_wall_timeout(base_cmd, rem_budget, watch_dir=out_dir)
     return rc
 
 
@@ -657,7 +694,7 @@ def run_ffmpeg(url: str, out_path: str, duration_sec: int, referer: str = "", co
         out_path,
     ])
     print("Starting ffmpeg recording...")
-    return run_with_wall_timeout(cmd, duration_sec + 60)
+    return run_with_wall_timeout(cmd, duration_sec + 35, watch_dir=os.path.dirname(out_path))
 
 
 def remux_dir_to_mp4(target_dir: str) -> list[str]:
@@ -935,16 +972,19 @@ def record_single_segment(stream_url: str, drm_keys: list[str], referer: str, co
     if not is_mpd:
         target_url, needs_re = pick_best_hls_variant(stream_url, referer, cookie)
 
+    seg_deadline = time.time() + duration_sec
     if is_mpd or needs_re:
         rc = run_n_m3u8dl(target_url, drm_keys, part_dir, save_name, duration_sec, referer, cookie)
-        if rc != 0 and not drm_keys:
-            print(f"N_m3u8DL-RE exited {rc}, falling back to ffmpeg...")
-            rc = run_ffmpeg(target_url, out_mp4, duration_sec, referer, cookie)
+        rem = int(seg_deadline - time.time())
+        if rc != 0 and not drm_keys and rem >= 15 and not remux_dir_to_mp4(part_dir):
+            print(f"N_m3u8DL-RE exited {rc}, falling back to ffmpeg ({rem}s left)...")
+            rc = run_ffmpeg(target_url, out_mp4, rem, referer, cookie)
     else:
         rc = run_ffmpeg(target_url, out_mp4, duration_sec, referer, cookie)
-        if rc != 0:
-            print(f"ffmpeg exited {rc}, falling back to N_m3u8DL-RE...")
-            rc = run_n_m3u8dl(target_url, drm_keys, part_dir, save_name, duration_sec, referer, cookie)
+        rem = int(seg_deadline - time.time())
+        if rc != 0 and rem >= 15 and not remux_dir_to_mp4(part_dir):
+            print(f"ffmpeg exited {rc}, falling back to N_m3u8DL-RE ({rem}s left)...")
+            rc = run_n_m3u8dl(target_url, drm_keys, part_dir, save_name, rem, referer, cookie)
 
     mp4s = remux_dir_to_mp4(part_dir)
     if not mp4s and raw_url.startswith("http") and not re.search(r"\.(mpd|m3u8|mp4)(\?|$|#)", raw_url, re.I):
@@ -970,9 +1010,15 @@ def concat_mp4_parts(mp4_list: list[str], final_mp4: str) -> list[str]:
                 safe_p = p.replace("'", "'\\''")
                 fh.write(f"file '{safe_p}'\n")
         res = subprocess.run([
-            "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", list_file,
+            "ffmpeg", "-y", "-fflags", "+genpts", "-f", "concat", "-safe", "0", "-i", list_file,
             "-c", "copy", "-movflags", "+faststart", final_mp4,
         ])
+        if res.returncode != 0 or not os.path.exists(final_mp4) or os.path.getsize(final_mp4) <= 10240:
+            print("Stream-copy concat failed, re-encoding merged sub-parts cleanly...")
+            res = subprocess.run([
+                "ffmpeg", "-y", "-fflags", "+genpts", "-f", "concat", "-safe", "0", "-i", list_file,
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", final_mp4,
+            ])
         if res.returncode == 0 and os.path.exists(final_mp4) and os.path.getsize(final_mp4) > 10240:
             for p in mp4_list:
                 if p != final_mp4 and os.path.exists(p):
