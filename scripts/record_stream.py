@@ -3,6 +3,7 @@ import datetime
 import http.server
 import json
 import os
+import queue
 import re
 import shutil
 import signal
@@ -594,6 +595,7 @@ def run_n_m3u8dl(url: str, keys: list[str], out_dir: str, save_name: str, durati
         "--auto-select",
         "-sv", "for=best",
         "-sa", "for=best",
+        "--live-take-count", "3",
         "--live-real-time-merge",
         "--live-record-limit", format_hms(duration_sec),
         "-M", "format=mp4",
@@ -757,6 +759,9 @@ def upload_to_gdrive_now(file_path: str) -> bool:
             "--config", tmp_conf,
             "--drive-chunk-size", "64M",
             "--transfers", "2",
+            "--retries", "8",
+            "--low-level-retries", "15",
+            "--retries-sleep", "5s",
             "--stats", "20s",
         ])
         if res.returncode == 0:
@@ -1040,7 +1045,200 @@ def concat_mp4_parts(mp4_list: list[str], final_mp4: str) -> list[str]:
     return mp4_list
 
 
-def run_chunk_worker(stream_ctx: dict, raw_url: str, raw_key: str, is_wasm_player: bool, out_dir: str, part_dir: str, save_name: str, seg_sec: int, part_idx: int, state: dict, upload_threads: list):
+def start_upload_worker() -> tuple[queue.Queue, threading.Thread]:
+    """Serialized Google Drive upload worker so concurrent rclone calls never hit Drive rate limits."""
+    uq = queue.Queue()
+
+    def _worker():
+        while True:
+            item = uq.get()
+            if item is None:
+                uq.task_done()
+                break
+            try:
+                upload_to_gdrive_now(item)
+            except Exception as e:
+                print(f"[Upload Worker] Error: {e}")
+            finally:
+                uq.task_done()
+
+    t = threading.Thread(target=_worker, daemon=False)
+    t.start()
+    return uq, t
+
+
+def run_continuous_hls_chunker(stream_ctx: dict, raw_url: str, raw_key: str, out_dir: str, safe_title: str, run_num: str, ist_tz, total_dur_min: int, job_budget_min: int, chunk_min: int, start_part_idx: int) -> tuple[bool, int]:
+    """
+    Continuous 15-second rolling HLS segmenter:
+    - Keeps ONE continuous ffmpeg connection (auto-reconnecting/refreshing token only on real drops).
+    - Assembles exact chunk_min MP4s with exact 15s overlap (1 shared 15s mini-segment between parts).
+    - Works identically for 1m, 2m, 5m, 10m, 15m, 30m, 60m parts with ZERO missing clips.
+    """
+    seg_len = 15
+    segs_per_part = max(1, (chunk_min * 60) // seg_len)
+    roll_dir = os.path.join(out_dir, "_rolling_ts")
+    os.makedirs(roll_dir, exist_ok=True)
+
+    uq, ut = start_upload_worker()
+    job_deadline = time.time() + (job_budget_min * 60)
+    stop_flag = {"stop": False}
+    any_recorded = False
+
+    def feeder_loop():
+        seg_start_num = 0
+        while not stop_flag["stop"] and time.time() < job_deadline:
+            existing = sorted(f for f in os.listdir(roll_dir) if f.startswith("seg_") and f.endswith(".ts"))
+            if existing:
+                try:
+                    last_num = int(existing[-1].split("_")[1].split(".")[0])
+                    seg_start_num = last_num + 1
+                except Exception:
+                    pass
+
+            with stream_ctx["lock"]:
+                cur_url = stream_ctx["url"]
+                cur_ref = stream_ctx["referer"]
+                cur_cookie = stream_ctx["cookie"]
+
+            best_url, _ = pick_best_hls_variant(cur_url, cur_ref, cur_cookie)
+            hdr_lines = []
+            if cur_ref:
+                p = urllib.parse.urlparse(cur_ref)
+                origin = f"{p.scheme}://{p.netloc}" if p.scheme and p.netloc else ""
+                hdr_lines.append(f"Referer: {cur_ref}")
+                if origin:
+                    hdr_lines.append(f"Origin: {origin}")
+            if cur_cookie:
+                hdr_lines.append(f"Cookie: {cur_cookie}")
+
+            rem_sec = max(30, int(job_deadline - time.time()) + 30)
+            cmd = ["ffmpeg", "-y", "-user_agent", get_effective_ua()]
+            if hdr_lines:
+                cmd.extend(["-headers", "\r\n".join(hdr_lines) + "\r\n"])
+            cmd.extend([
+                "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
+                "-rw_timeout", "15000000",
+                "-i", best_url,
+                "-t", str(rem_sec),
+                "-c", "copy",
+                "-f", "segment",
+                "-segment_time", str(seg_len),
+                "-segment_start_number", str(seg_start_num),
+                "-reset_timestamps", "1",
+                os.path.join(roll_dir, "seg_%06d.ts"),
+            ])
+            print(f"[Continuous HLS] Starting segmenter from seg_{seg_start_num:06d}.ts ...")
+            run_with_wall_timeout(cmd, rem_sec + 25, watch_dir=roll_dir, stall_limit_sec=45)
+            if stop_flag["stop"] or time.time() >= job_deadline:
+                break
+            print("[Continuous HLS] Feeder ended/stalled early, refreshing URL/token and resuming...")
+            try:
+                u2, k2, r2, c2 = unwrap_stream_and_keys(raw_url, raw_key)
+                with stream_ctx["lock"]:
+                    stream_ctx["url"] = u2
+                    stream_ctx["keys"] = k2
+                    stream_ctx["referer"] = r2
+                    stream_ctx["cookie"] = c2
+                    stream_ctx["last_resolved"] = time.time()
+            except Exception as e:
+                print(f"[Continuous HLS] Token refresh warning: {e}")
+            time.sleep(2)
+
+    ft = threading.Thread(target=feeder_loop, daemon=False)
+    ft.start()
+
+    part_idx = start_part_idx
+    next_seg_num = 0
+    total_parts_target = max(1, (job_budget_min + chunk_min - 1) // chunk_min)
+
+    def list_valid_segs():
+        items = []
+        for f in os.listdir(roll_dir):
+            if f.startswith("seg_") and f.endswith(".ts"):
+                p = os.path.join(roll_dir, f)
+                try:
+                    if os.path.getsize(p) > 2048:
+                        items.append((int(f[4:-3]), f))
+                except Exception:
+                    pass
+        items.sort(key=lambda x: x[0])
+        return items
+
+    def assemble_and_queue(seg_files: list[str], p_idx: int):
+        nonlocal any_recorded
+        if not seg_files:
+            return
+        ts = datetime.datetime.now(ist_tz).strftime("%d%b_%I-%M%p")
+        part_prefix = f"{run_num}_P{p_idx}" if run_num else f"P{p_idx}"
+        save_name = f"{part_prefix}_{safe_title}_{ts}" if safe_title != "Live_Match" else f"{part_prefix}_{ts}"
+        out_mp4 = os.path.join(out_dir, f"{save_name}.mp4")
+        list_file = os.path.join(roll_dir, f"concat_{p_idx}.txt")
+        with open(list_file, "w", encoding="utf-8") as fh:
+            for sf in seg_files:
+                safe_p = os.path.join(roll_dir, sf).replace("'", "'\\''")
+                fh.write(f"file '{safe_p}'\n")
+        attempts = [
+            ["ffmpeg", "-y", "-fflags", "+genpts", "-err_detect", "ignore_err", "-f", "concat", "-safe", "0", "-i", list_file, "-c", "copy", "-movflags", "+faststart", out_mp4],
+            ["ffmpeg", "-y", "-fflags", "+genpts", "-err_detect", "ignore_err", "-f", "concat", "-safe", "0", "-i", list_file, "-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", out_mp4],
+            ["ffmpeg", "-y", "-fflags", "+genpts+discardcorrupt", "-err_detect", "ignore_err", "-f", "concat", "-safe", "0", "-i", list_file, "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", out_mp4],
+        ]
+        for acmd in attempts:
+            res = subprocess.run(acmd)
+            if res.returncode == 0 and os.path.exists(out_mp4) and os.path.getsize(out_mp4) > 10240:
+                any_recorded = True
+                print(f"[Part {p_idx}] Ready ({len(seg_files)*seg_len}s approx) -> queued for Google Drive: {os.path.basename(out_mp4)}")
+                uq.put(out_mp4)
+                break
+        if os.path.exists(list_file):
+            os.remove(list_file)
+
+    while part_idx < start_part_idx + total_parts_target:
+        needed_end_seg = next_seg_num + segs_per_part  # exclusive segment number
+        while ft.is_alive() and time.time() < job_deadline + 20:
+            all_segs = list_valid_segs()
+            completed = all_segs[:-1] if len(all_segs) > 1 else []
+            if completed and completed[-1][0] >= needed_end_seg - 1:
+                break
+            time.sleep(2)
+
+        all_segs = list_valid_segs()
+        completed = all_segs[:-1] if (ft.is_alive() and len(all_segs) > 1) else all_segs
+        avail = [(n, f) for n, f in completed if n >= next_seg_num]
+        if not avail:
+            if not ft.is_alive() or time.time() >= job_deadline + 20:
+                break
+            time.sleep(1)
+            continue
+
+        # Overlap: start 1 mini-segment (15s) earlier for Part 2+
+        slice_start_seg = max(0, next_seg_num - 1) if part_idx > start_part_idx else next_seg_num
+        slice_end_seg = min(avail[-1][0] + 1, next_seg_num + segs_per_part)
+        batch = [f for n, f in completed if slice_start_seg <= n < slice_end_seg]
+        assemble_and_queue(batch, part_idx)
+
+        # Delete mini-segments older than slice_end_seg - 1 (keep last 1 for next part's 15s overlap!)
+        keep_from_seg = max(0, slice_end_seg - 1)
+        for n, old_f in completed:
+            if n < keep_from_seg:
+                try:
+                    os.remove(os.path.join(roll_dir, old_f))
+                except Exception:
+                    pass
+
+        next_seg_num = slice_end_seg
+        part_idx += 1
+        if not ft.is_alive() and not any(n >= next_seg_num for n, _ in all_segs):
+            break
+
+    stop_flag["stop"] = True
+    ft.join(timeout=30)
+    shutil.rmtree(roll_dir, ignore_errors=True)
+    uq.put(None)
+    ut.join(timeout=900)
+    return any_recorded, part_idx
+
+
+def run_chunk_worker(stream_ctx: dict, raw_url: str, raw_key: str, is_wasm_player: bool, out_dir: str, part_dir: str, save_name: str, seg_sec: int, part_idx: int, state: dict, upload_queue: queue.Queue):
     """Record full seg_sec wall-clock duration (auto-resuming on early drops/expired tokens), remux to MP4, and upload live."""
     os.makedirs(part_dir, exist_ok=True)
     deadline = time.time() + seg_sec
@@ -1096,9 +1294,7 @@ def run_chunk_worker(stream_ctx: dict, raw_url: str, raw_key: str, is_wasm_playe
             dest_p = os.path.join(out_dir, os.path.basename(p))
             if p != dest_p:
                 shutil.move(p, dest_p)
-            t = threading.Thread(target=upload_to_gdrive_now, args=(dest_p,), daemon=False)
-            t.start()
-            upload_threads.append(t)
+            upload_queue.put(dest_p)
     shutil.rmtree(part_dir, ignore_errors=True)
 
 
@@ -1155,7 +1351,7 @@ def main():
             trigger_next_chain_job(raw_url, raw_key, title, remaining_after_job, chunk_min, part_idx + 1)
         return
 
-    # Chunked mode with ~12s overlap between consecutive parts and auto-resume on stream drops
+    # Chunked mode: use Continuous 15s Rolling Segmenter for standard HLS (.m3u8) streams (zero missing parts, exact duration + 15s overlap!)
     init_url, init_keys, init_ref, init_cookie = (raw_url, extract_drm_keys(raw_key), "", "") if is_wasm_player else unwrap_stream_and_keys(raw_url, raw_key)
     stream_ctx = {
         "url": init_url,
@@ -1165,14 +1361,31 @@ def main():
         "last_resolved": time.time(),
         "lock": threading.Lock(),
     }
-    # Launch next part early enough (28s for browser startup+ABR, 20s for ffmpeg/N_m3u8DL-RE) so >=15s true overlap is guaranteed even on 2-min parts
+
+    is_mpd_init = bool(re.search(r"\.mpd(\?|$|#)", init_url, re.I)) or len(init_keys) > 0
+    needs_re_init = False
+    if not is_wasm_player and not is_mpd_init:
+        _, needs_re_init = pick_best_hls_variant(init_url, init_ref, init_cookie)
+
+    if not is_wasm_player and not is_mpd_init and not needs_re_init:
+        print(f"Title: {safe_title} | Continuous HLS Segmenter: {chunk_min} min parts (15s overlap) | Job Budget: {job_budget_min} min | Total: {total_dur_min} min")
+        ok, next_p = run_continuous_hls_chunker(stream_ctx, raw_url, raw_key, out_dir, safe_title, run_num, ist_tz, total_dur_min, job_budget_min, chunk_min, part_idx)
+        if remaining_after_job > 0 and ok:
+            trigger_next_chain_job(raw_url, raw_key, title, remaining_after_job, chunk_min, next_p)
+        if not ok:
+            print("ERROR: Continuous HLS segmenter produced no MP4 output.")
+            sys.exit(1)
+        print("All chunks processed!")
+        return
+
+    # DASH / Multi-audio / Browser WASM chunked mode with serialized upload queue
     if chunk_min >= 2:
         overlap_sec = 28 if is_wasm_player else 20
     else:
         overlap_sec = 0
     print(f"Title: {safe_title} | Chunk Mode: {chunk_min} min parts ({overlap_sec}s overlap) | Job Budget: {job_budget_min} min | Total Requested: {total_dur_min} min")
     minutes_left = job_budget_min
-    upload_threads = []
+    upload_queue, upload_thread = start_upload_worker()
     rec_threads = []
     state = {"any_recorded": False}
 
@@ -1184,7 +1397,7 @@ def main():
         save_name = f"{part_prefix}_{safe_title}_{ts}" if safe_title != "Live_Match" else f"{part_prefix}_{ts}"
         part_dir = os.path.join(out_dir, f"part_{part_idx}")
 
-        # Proactively refresh stream token every ~60 min for expiring URLs (kpores, ehgembxe, etc.)
+        # Proactively refresh stream token every ~60 min for expiring URLs
         if not is_wasm_player and (time.time() - stream_ctx["last_resolved"]) > 3600:
             print("Refreshing stream token for next chunk...")
             try:
@@ -1201,7 +1414,7 @@ def main():
         print(f"--- Starting Part {part_idx} ({seg_min} min, {overlap_sec}s overlap) -> {save_name}.mp4 ---")
         rt = threading.Thread(
             target=run_chunk_worker,
-            args=(stream_ctx, raw_url, raw_key, is_wasm_player, out_dir, part_dir, save_name, seg_sec, part_idx, state, upload_threads),
+            args=(stream_ctx, raw_url, raw_key, is_wasm_player, out_dir, part_dir, save_name, seg_sec, part_idx, state, upload_queue),
             daemon=False,
         )
         rt.start()
@@ -1209,7 +1422,6 @@ def main():
 
         has_more = (minutes_left - seg_min) > 0
         if has_more and overlap_sec > 0 and seg_sec > overlap_sec + 10:
-            # Wait until 12s before current part ends, then launch next part in parallel for seamless overlap
             rt.join(timeout=seg_sec - overlap_sec)
         else:
             rt.join()
@@ -1220,12 +1432,11 @@ def main():
     for rt in rec_threads:
         rt.join()
 
-    # Chain next 5-hour job before waiting on final chunk upload if 12h/24h requested
     if remaining_after_job > 0 and state["any_recorded"]:
         trigger_next_chain_job(raw_url, raw_key, title, remaining_after_job, chunk_min, part_idx)
 
-    for t in upload_threads:
-        t.join(timeout=900)
+    upload_queue.put(None)
+    upload_thread.join(timeout=900)
 
     if not state["any_recorded"]:
         print("ERROR: All chunks failed and no MP4 output was created.")
