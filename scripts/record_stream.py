@@ -931,12 +931,20 @@ def record_via_browser_capture(target_url: str, out_webm: str, duration_sec: int
                     browser.close()
                     return 1
 
-                # Wait for duration_sec while chunks stream to disk
+                # Wait for duration_sec while chunks stream to disk (with 50s stall watchdog)
                 elapsed = 0
+                last_bw = bytes_written
+                last_bw_ts = time.time()
                 while elapsed < duration_sec:
                     step = min(5, duration_sec - elapsed)
                     page.wait_for_timeout(step * 1000)
                     elapsed += step
+                    if bytes_written > last_bw:
+                        last_bw = bytes_written
+                        last_bw_ts = time.time()
+                    elif (time.time() - last_bw_ts) >= 50 and elapsed >= 50:
+                        print("Browser capture stalled (no new bytes for 50s), stopping to resume...")
+                        break
 
                 try:
                     target_frame.evaluate("() => { if (window.__pyRec && window.__pyRec.state !== 'inactive') window.__pyRec.stop(); }")
