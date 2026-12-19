@@ -546,7 +546,7 @@ def _dir_bytes(path: str) -> int:
     return total
 
 
-def run_with_wall_timeout(cmd: list[str], wall_limit_sec: int, watch_dir: str = "", stall_limit_sec: int = 50) -> int:
+def run_with_wall_timeout(cmd: list[str], wall_limit_sec: int, watch_dir: str = "", stall_limit_sec: int = 50, stop_event: threading.Event | None = None) -> int:
     """Run subprocess with hard wall-clock limit AND stall watchdog (kills if 0 new bytes for stall_limit_sec)."""
     proc = subprocess.Popen(cmd)
     start_ts = time.time()
@@ -557,6 +557,9 @@ def run_with_wall_timeout(cmd: list[str], wall_limit_sec: int, watch_dir: str = 
         rc = proc.poll()
         if rc is not None:
             return rc
+
+        if stop_event is not None and stop_event.is_set():
+            break
 
         now = time.time()
         if (now - start_ts) >= wall_limit_sec:
@@ -759,10 +762,12 @@ def upload_to_gdrive_now(file_path: str) -> bool:
             "--config", tmp_conf,
             "--drive-chunk-size", "64M",
             "--transfers", "2",
+            "--tpslimit", "4",
             "--retries", "8",
             "--low-level-retries", "15",
             "--retries-sleep", "5s",
             "--stats", "20s",
+            "-v",
         ])
         if res.returncode == 0:
             print(f"[Live Upload] Uploaded {os.path.basename(file_path)} successfully!")
@@ -1081,12 +1086,12 @@ def run_continuous_hls_chunker(stream_ctx: dict, raw_url: str, raw_key: str, out
 
     uq, ut = start_upload_worker()
     job_deadline = time.time() + (job_budget_min * 60)
-    stop_flag = {"stop": False}
+    stop_event = threading.Event()
     any_recorded = False
 
     def feeder_loop():
         seg_start_num = 0
-        while not stop_flag["stop"] and time.time() < job_deadline:
+        while not stop_event.is_set() and time.time() < job_deadline:
             existing = sorted(f for f in os.listdir(roll_dir) if f.startswith("seg_") and f.endswith(".ts"))
             if existing:
                 try:
@@ -1128,8 +1133,12 @@ def run_continuous_hls_chunker(stream_ctx: dict, raw_url: str, raw_key: str, out
                 os.path.join(roll_dir, "seg_%06d.ts"),
             ])
             print(f"[Continuous HLS] Starting segmenter from seg_{seg_start_num:06d}.ts ...")
-            run_with_wall_timeout(cmd, rem_sec + 25, watch_dir=roll_dir, stall_limit_sec=45)
-            if stop_flag["stop"] or time.time() >= job_deadline:
+            rc = run_with_wall_timeout(cmd, rem_sec + 25, watch_dir=roll_dir, stall_limit_sec=45, stop_event=stop_event)
+            if stop_event.is_set() or time.time() >= job_deadline:
+                break
+            has_any_ts = any(f.startswith("seg_") and f.endswith(".ts") and os.path.getsize(os.path.join(roll_dir, f)) > 2048 for f in os.listdir(roll_dir))
+            if rc != 0 and not has_any_ts and not any_recorded:
+                print(f"[Continuous HLS] Segmenter failed immediately (exit {rc}, 0 segments); falling back to chunk worker...")
                 break
             print("[Continuous HLS] Feeder ended/stalled early, refreshing URL/token and resuming...")
             try:
@@ -1230,7 +1239,7 @@ def run_continuous_hls_chunker(stream_ctx: dict, raw_url: str, raw_key: str, out
         if not ft.is_alive() and not any(n >= next_seg_num for n, _ in all_segs):
             break
 
-    stop_flag["stop"] = True
+    stop_event.set()
     ft.join(timeout=30)
     shutil.rmtree(roll_dir, ignore_errors=True)
     uq.put(None)
@@ -1362,21 +1371,21 @@ def main():
         "lock": threading.Lock(),
     }
 
+    is_wasm_init = is_wasm_player or any(d in (init_url + " " + init_ref).lower() for d in ("ehgembxe", "prodigyliquise", "rigiy", "trengdft", "gistero", "trend", "wixmp"))
     is_mpd_init = bool(re.search(r"\.mpd(\?|$|#)", init_url, re.I)) or len(init_keys) > 0
     needs_re_init = False
-    if not is_wasm_player and not is_mpd_init:
+    if not is_wasm_init and not is_mpd_init:
         _, needs_re_init = pick_best_hls_variant(init_url, init_ref, init_cookie)
 
-    if not is_wasm_player and not is_mpd_init and not needs_re_init:
+    if not is_wasm_init and not is_mpd_init and not needs_re_init:
         print(f"Title: {safe_title} | Continuous HLS Segmenter: {chunk_min} min parts (15s overlap) | Job Budget: {job_budget_min} min | Total: {total_dur_min} min")
         ok, next_p = run_continuous_hls_chunker(stream_ctx, raw_url, raw_key, out_dir, safe_title, run_num, ist_tz, total_dur_min, job_budget_min, chunk_min, part_idx)
-        if remaining_after_job > 0 and ok:
-            trigger_next_chain_job(raw_url, raw_key, title, remaining_after_job, chunk_min, next_p)
-        if not ok:
-            print("ERROR: Continuous HLS segmenter produced no MP4 output.")
-            sys.exit(1)
-        print("All chunks processed!")
-        return
+        if ok:
+            if remaining_after_job > 0:
+                trigger_next_chain_job(raw_url, raw_key, title, remaining_after_job, chunk_min, next_p)
+            print("All chunks processed!")
+            return
+        print("Continuous HLS segmenter produced no MP4 output, falling back to N_m3u8DL-RE/Browser chunk mode...")
 
     # DASH / Multi-audio / Browser WASM chunked mode with serialized upload queue
     if chunk_min >= 2:
