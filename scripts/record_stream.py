@@ -1165,7 +1165,11 @@ def main():
         "last_resolved": time.time(),
         "lock": threading.Lock(),
     }
-    overlap_sec = 15 if chunk_min >= 2 else 0
+    # Launch next part early enough (28s for browser startup+ABR, 20s for ffmpeg/N_m3u8DL-RE) so >=15s true overlap is guaranteed even on 2-min parts
+    if chunk_min >= 2:
+        overlap_sec = 28 if is_wasm_player else 20
+    else:
+        overlap_sec = 0
     print(f"Title: {safe_title} | Chunk Mode: {chunk_min} min parts ({overlap_sec}s overlap) | Job Budget: {job_budget_min} min | Total Requested: {total_dur_min} min")
     minutes_left = job_budget_min
     upload_threads = []
